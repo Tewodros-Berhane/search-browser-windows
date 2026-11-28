@@ -45,7 +45,7 @@ public:
     };
 
     static std::optional<AddressCommand> matching(std::string_view typed, const Availability& avail);
-    static std::optional<AddressCommand> near(std::string_view typed, const Availability& avail);
+    static std::optional<AddressCommand> matchNear(std::string_view typed, const Availability& avail);
     static std::vector<AddressCommand> listed(std::string_view typed,
                                               const Availability& avail,
                                               const std::unordered_set<std::string>& takenIds = {},

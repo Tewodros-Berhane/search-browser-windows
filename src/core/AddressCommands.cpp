@@ -154,7 +154,7 @@ std::optional<AddressCommand> AddressCommands::matching(std::string_view typed, 
     return std::nullopt;
 }
 
-std::optional<AddressCommand> AddressCommands::near(std::string_view typed, const Availability& avail) {
+std::optional<AddressCommand> AddressCommands::matchNear(std::string_view typed, const Availability& avail) {
     if (!avail.commandBarEnabled) return std::nullopt;
     const std::string needle = Fuzzy::toLowerAscii(Fuzzy::trimWhitespace(typed));
     if (needle.size() < 3 || matching(needle, avail).has_value()) return std::nullopt;

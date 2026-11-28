@@ -112,7 +112,10 @@ bool MainWindow::create(HINSTANCE instance,
     } else {
         prefs_ = prefs;
     }
-    engine::KeptPicture::resetFolderForLaunch(engine::KeptPicture::defaultFolder());
+    static std::once_flag keptPicResetOnce;
+    std::call_once(keptPicResetOnce, []() {
+        engine::KeptPicture::resetFolderForLaunch(engine::KeptPicture::defaultFolder());
+    });
     QueryPerformanceFrequency(&qpcFreq_);
     QueryPerformanceCounter(&lastTick_);
     sysDark_ = queryWindowsDarkTheme();
@@ -230,6 +233,16 @@ bool MainWindow::create(HINSTANCE instance,
         pageStage_.onTabChanged(act);
         if (pageStage_.needsTick()) {
             ensureAnimTimer();
+        }
+        bool domFs = false;
+        if (act && tabManager_) {
+            if (auto* h = tabManager_->hostFor(act->id())) {
+                domFs = h->isFullScreen();
+            }
+        }
+        if (fullScreen_.isPageFullScreen() != domFs) {
+            fullScreen_.setPageFullScreen(domFs);
+            updateThemeBackdrop();
         }
         syncWindowTitleSoon();
         if (tabManager_) {
@@ -446,7 +459,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_XBUTTONDOWN:
         if (tabManager_) {
             if (HIWORD(wParam) == XBUTTON1) {
-                tabManager_->goBack(tabManager_->activeTabId());
+                tabManager_->goBack(tabManager_->activeTabId(), false);
                 return TRUE;
             }
             if (HIWORD(wParam) == XBUTTON2) {
@@ -560,6 +573,16 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         updateThemeBackdrop();
         renderFrame();
         return 0;
+
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMPOWERSTATUSCHANGE) {
+            if (pageStage_.needsTick() || !sidebarWidth_.isSettled() || fullScreen_.needsTick()) {
+                ensureAnimTimer();
+            }
+            renderFrame();
+            return TRUE;
+        }
+        break;
 
     case kMsgFollowReload:
         if (prefs_) {
@@ -1280,7 +1303,13 @@ void MainWindow::saveFrameNow(bool syncNow) const {
 void MainWindow::ensureAnimTimer() {
     if (hwnd_) {
         QueryPerformanceCounter(&lastTick_);
-        SetTimer(hwnd_, kAnimTimerId, 8, nullptr); // ~120Hz frame tick
+        const auto policy = currentMotionPolicy();
+        const auto fp = prefs_ ? prefs_->fastPages() : design::FastPages::Never;
+        const auto mode = engine::FrameRatePolicy::parseMode(design::toString(fp));
+        const bool fast = !policy.reduced() &&
+                          engine::FrameRatePolicy::shouldAllowFastFrames(
+                              mode, engine::FrameRatePolicy::isOnAcPower());
+        SetTimer(hwnd_, kAnimTimerId, fast ? 8u : 16u, nullptr);
     }
 }
 
@@ -1490,7 +1519,7 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         return true;
     }
     if (alt && vk == VK_LEFT) {
-        if (tabManager_) tabManager_->goBack(tabManager_->activeTabId());
+        if (tabManager_) tabManager_->goBack(tabManager_->activeTabId(), false);
         return true;
     }
     if (alt && vk == VK_RIGHT) {
@@ -1539,6 +1568,7 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         if (outcome == EscapeOutcome::ExitFullScreen) {
             if (fullScreen_.isPageFullScreen() && tabManager_) {
                 tabManager_->exitDomFullScreen(tabManager_->activeTabId());
+                return true;
             }
             if (fullScreen_.isWindowFullScreen()) {
                 fullScreen_.exitWindowFullScreen(hwnd_);

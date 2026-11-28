@@ -6,6 +6,7 @@
 #include <d2d1_1.h>
 #include <dwrite.h>
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 #include <functional>
@@ -55,9 +56,16 @@ public:
     bool handleClick(float xDip, float yDip, const D2D1_RECT_F& cardDip, const engine::Tab* activeTab) const;
 
 private:
+    void ensureCoverBitmap(ID2D1DeviceContext* ctx, const engine::Tab* activeTab);
+
     uint64_t lastActiveTabId_ = 0;
     float coverAlpha_ = 0.0f;
     bool fadingOutCover_ = false;
+
+    const void* cachedCoverPtr_ = nullptr;
+    uint64_t cachedCoverVer_ = 0;
+    ID2D1DeviceContext* cachedCtx_ = nullptr;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> cachedCoverBitmap_;
 };
 
 } // namespace search::ui

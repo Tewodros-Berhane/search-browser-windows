@@ -92,8 +92,12 @@ int main() {
         CHECK(DNSRetryPolicy::isLookupFailure(DNSRetryPolicy::fromWebView2Status(13))); // HOST_NAME_NOT_RESOLVED
         CHECK(!DNSRetryPolicy::isLookupFailure(DNSRetryPolicy::fromWebView2Status(16))); // UNEXPECTED_ERROR
         CHECK(DNSRetryPolicy::fromWebView2Status(11) == LookupError::Disconnected);
+        CHECK(DNSRetryPolicy::fromWebView2Status(12) == LookupError::CannotConnect);
+        CHECK(DNSRetryPolicy::fromWebView2Status(2) == LookupError::UntrustedCert);
         CHECK(!DNSRetryPolicy::isLookupFailure(LookupError::Disconnected));
         CHECK(DNSRetryPolicy::messageForError(LookupError::Disconnected) == "No connection.");
+        CHECK(DNSRetryPolicy::messageForError(LookupError::CannotConnect) == "The site refused the connection.");
+        CHECK(DNSRetryPolicy::messageForError(LookupError::UntrustedCert) == "The connection isn't secure.");
         CHECK(!DNSRetryPolicy::isLookupFailure(DNSRetryPolicy::fromWebView2Status(0)));
 
         CHECK(DNSRetryPolicy::mayRetry("https://example.com/a", "GET", false, false, false));
@@ -303,15 +307,25 @@ int main() {
 
         // Pin label only uses pinTitle while asleep at pin home; awake shows live page title
         Tab pinned(12, false);
-        pinned.setPin("pin-1", "Mail");
+        pinned.setPin("pin-1", "Mail", "https://mail.example.com/");
+        pinned.onNavigationStarted("https://mail.example.com/");
         pinned.markSleep(nullptr);
         CHECK(pinned.label() == "Mail");
         pinned.beginWake();
         pinned.onNavigationStarted("https://mail.example.com/inbox");
         pinned.onTitleChanged("Inbox (4)");
         CHECK(pinned.label() == "Inbox (4)");
+        pinned.markSleep(nullptr);
+        CHECK(pinned.label() == "Inbox (4)"); // navigated away from pin home -> uses page title
 
-        // Internal pages trail navigation
+        // Draft flag resets cleanly on commit; reading progress rounds to 0.01
+        lazy.setHasUnsavedDraft(true);
+        lazy.onNavigationCommitted("https://www.example.com/next");
+        CHECK(!lazy.toSleepState(false, false, false).hasUnsavedDraft);
+        lazy.setReadingProgress(0.4567);
+        CHECK(lazy.readingProgress() == 0.46);
+
+        // Internal pages trail + behind navigation
         lazy.showInternalPage({"history", "History", "search://history"});
         lazy.showInternalPage({"bookmarks", "Bookmarks", "search://bookmarks"});
         CHECK(lazy.canGoBack());
@@ -321,6 +335,10 @@ int main() {
         CHECK(lazy.canGoForward());
         CHECK(lazy.stepInternalForward());
         CHECK(lazy.internalPage()->kind == "bookmarks");
+        lazy.onNavigationStarted("https://www.example.com/opened-from-bookmarks");
+        CHECK(!lazy.internalPage().has_value());
+        CHECK(lazy.behindInternalPage().has_value());
+        CHECK(lazy.canGoBack());
 
         // Crash loop protection: <= 2 recoveries in 60s allowed; 3rd trips gaveUp -> dead
         lazy.onNavigationCommitted("https://heavy.example.com/");
@@ -437,24 +455,34 @@ int main() {
         CHECK(tm.liveWebViewCount() == 0); // no HWND in unit test -> still 0, none of 1..49 touched
         CHECK(tm.activeTab()->label() == "Site 0");
 
-        // Private tab formats "Private Tab" via WindowTitle
+        // Private isolation root chain propagation (A -> B -> C all share Private-<A>)
         const uint64_t privId = tm.newTab("https://secret.example.org/", {.select = true, .isPrivate = true});
+        const uint64_t privChild = tm.newTab("https://secret2.example.org/", {.select = false, .isPrivate = true, .openerTabId = privId});
+        const uint64_t privGrand = tm.newTab("https://secret3.example.org/", {.select = false, .isPrivate = true, .openerTabId = privChild});
+        CHECK(tm.findTab(privGrand)->privateRootId() == privId);
         CHECK(search::ui::WindowTitle::format("Secret Page", std::nullopt, tm.findTab(privId)->isPrivate()) == "Private Tab");
 
-        // Active call-hold and unsaved draft prevent sleeping; critical pressure sleeps idle tab with JPEG cover
-        const uint64_t callId = tm.newTab("https://meet.example.com/", {.select = false});
+        // Active call-hold, awakeSites, and unsaved draft prevent sleeping; critical pressure sleeps idle tab
+        tmPrefs.setAwakeSites({"stayawake.example.com"});
+        const uint64_t stayId = tm.newTab("https://stayawake.example.com/", {.select = false, .lazyOverride = false});
+        tm.findTab(stayId)->setHasWebView(true);
+
+        const uint64_t callId = tm.newTab("https://meet.example.com/", {.select = false, .lazyOverride = false});
         tm.findTab(callId)->setHasWebView(true);
         tm.findTab(callId)->setActiveCallCapture(true);
 
         const uint64_t idleId = restoredIds[5];
+        tm.selectTab(idleId);
         tm.findTab(idleId)->setHasWebView(true);
+        tm.selectTab(privId);
 
         tmPrefs.setSleepsTabs(true);
         tm.tick(TabManager::Clock::now(), MemoryPressure::Critical);
         CHECK(!tm.findTab(callId)->isAsleep()); // protected by active call capture
+        CHECK(!tm.findTab(stayId)->isAsleep()); // protected by awakeSites
         CHECK(tm.findTab(idleId)->isAsleep());  // slept under critical pressure
 
-        // Sleep with JPEG bytes & verify PageStage wake cover fade (0.20s)
+        // Sleep with JPEG bytes & verify PageStage wake cover fade (0.20s) + needsTick on same-tab update
         const std::vector<uint8_t> fakeJpeg{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10};
         tm.sleepTabNow(restoredIds[6], fakeJpeg);
         CHECK(tm.findTab(restoredIds[6])->isAsleep());
@@ -463,22 +491,32 @@ int main() {
         search::ui::PageStage stage;
         tm.selectTab(restoredIds[6]);
         stage.onTabChanged(tm.activeTab());
+        CHECK(!stage.needsTick());
         search::motion::MotionPolicy normalMotion{};
         CHECK(!stage.tickAnimations(0.05, normalMotion, tm.activeTab()));
         CHECK(stage.coverAlpha() == 1.0f); // stays opaque until painted
 
         tm.activeTab()->setPainted(true);
+        tm.activeTab()->clearCover();
+        stage.onTabChanged(tm.activeTab());
+        CHECK(stage.needsTick()); // immediately schedules anim timer even before first tickAnimations!
         CHECK(stage.tickAnimations(0.10, normalMotion, tm.activeTab())); // half faded
         CHECK(stage.coverAlpha() > 0.0f && stage.coverAlpha() < 1.0f);
         CHECK(!stage.tickAnimations(0.15, normalMotion, tm.activeTab())); // fully faded
         CHECK(stage.coverAlpha() == 0.0f);
 
-        // Trouble retry button hit-testing
+        // Trouble retry button hit-testing works even after crash loop gives up (dead tab)
         tm.activeTab()->setFailure("No connection.", "https://site6.example.com/");
         const D2D1_RECT_F cardDip{0.0f, 0.0f, 800.0f, 600.0f};
         const auto btn = search::ui::PageStage::troubleRetryRect(cardDip);
         CHECK(stage.handleClick((btn.left + btn.right) * 0.5f, (btn.top + btn.bottom) * 0.5f, cardDip, tm.activeTab()));
         CHECK(!stage.handleClick(10.0f, 10.0f, cardDip, tm.activeTab()));
+        auto tCrash = CrashCount::Clock::now();
+        CHECK(tm.activeTab()->recoverFromCrash(PageEndReason::Crash, tCrash));
+        CHECK(tm.activeTab()->recoverFromCrash(PageEndReason::Crash, tCrash + std::chrono::seconds(1)));
+        CHECK(!tm.activeTab()->recoverFromCrash(PageEndReason::Crash, tCrash + std::chrono::seconds(2)));
+        CHECK(tm.activeTab()->isDead());
+        CHECK(stage.handleClick((btn.left + btn.right) * 0.5f, (btn.top + btn.bottom) * 0.5f, cardDip, tm.activeTab()));
 
         // swipeBackCloses returns to opener on Back when enabled
         const uint64_t openerId = tm.newTab("https://news.example.com/", {.select = true});

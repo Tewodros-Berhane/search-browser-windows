@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,15 +17,17 @@ enum class LookupError {
     HostNotFound,
     DnsFailed,
     ConnectionAborted,
+    CannotConnect,
     Disconnected,
     TimedOut,
+    UntrustedCert,
     Other,
 };
 
 /// Pure DNS retry policy matching DNSRetry.swift (`delays = [1, 3, 8]`, GET/HEAD/non-form/known-or-not-guessed).
 struct DNSRetryPolicy {
     static constexpr std::array<double, 3> delays = {1.0, 3.0, 8.0};
-    static constexpr std::string_view tryingMessage = "Couldn't find this site. Trying again...";
+    static constexpr std::string_view tryingMessage = "Couldn't find this site. Trying again\xE2\x80\xA6";
     static constexpr std::string_view gaveUpMessage =
         "Couldn't find this site.\nCheck the address or your connection.";
 
@@ -142,6 +145,7 @@ public:
     void stopNetworkMonitor();
 
 private:
+    mutable std::mutex mutex_;
     void* handle_ = nullptr;
     std::function<void()> callback_;
     DispatchFn dispatch_;

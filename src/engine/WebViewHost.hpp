@@ -61,6 +61,7 @@ public:
         bool middleRelay = true;
         bool pageDrafts = true;
         bool fadeScrollbars = false;
+        bool backspaceNav = false;
         std::string sessionRestoreScript;
         std::string placeRestoreScript;
     };
@@ -72,6 +73,7 @@ public:
     static std::wstring middleRelayScript();
     static std::wstring pageDraftsScript();
     static std::wstring scrollbarsScript(bool fadeOverlay);
+    static std::wstring backspaceNavScript();
 
     static std::vector<DocumentScript> buildDefaultScripts(const Options& options);
     static ScriptDiff diffScripts(const std::vector<DocumentScript>& current,
@@ -130,6 +132,7 @@ public:
         std::function<void(bool canGoBack, bool canGoForward)> onHistoryChanged;
         std::function<void(bool playing)> onAudioPlayingChanged;
         std::function<void(bool muted)> onMutedChanged;
+        std::function<void(bool active)> onCallCaptureChanged;
         std::function<void(bool fullscreen)> onFullScreenChanged;
         std::function<void(double zoom)> onZoomFactorChanged;
         std::function<void(PageEndReason reason, int kind, int nativeReason)> onProcessFailed;
@@ -139,6 +142,7 @@ public:
         std::function<bool(UINT virtualKey, int keyEventKind, INT lParam)> onAcceleratorKeyPressed;
         std::function<void()> onCursorChanged;
         std::function<void(bool focused)> onFocusChanged;
+        std::function<void()> onFirstInputOrInteract;
     };
 
     void setCallbacks(Callbacks callbacks);
@@ -172,6 +176,8 @@ public:
 
     void executeScript(const std::wstring& js,
                        std::function<void(HRESULT hr, const std::wstring& jsonResult)> cb = nullptr);
+    void queryAnyFrameTrue(const std::wstring& js,
+                           std::function<void(bool anyTrue)> cb);
     void capturePreviewJpeg(std::function<void(std::vector<uint8_t> jpegBytes)> cb);
 
     void trySuspend(std::function<void(bool ok)> cb = nullptr);
@@ -181,6 +187,7 @@ public:
     void updateDocumentScripts(const std::vector<DocumentScript>& desired);
     const std::vector<DocumentScript>& documentScripts() const noexcept { return desiredScripts_; }
 
+    void refreshRendererProcessPids();
     uint32_t browserProcessId() const noexcept;
     std::vector<uint32_t> rendererProcessPids() const;
     bool isReady() const noexcept { return ready_; }
@@ -216,10 +223,21 @@ private:
     std::vector<std::pair<std::string, std::pair<std::wstring, std::wstring>>> activeScripts_;
 
 #if defined(SEARCH_HAS_WEBVIEW2) && SEARCH_HAS_WEBVIEW2
+    struct SubframeEntry {
+        Microsoft::WRL::ComPtr<ICoreWebView2Frame> frame;
+        uint32_t frameId = 0;
+        EventRegistrationToken msgTok{};
+        EventRegistrationToken destroyTok{};
+    };
+
     Microsoft::WRL::ComPtr<ICoreWebView2Environment> env_;
     Microsoft::WRL::ComPtr<ICoreWebView2CompositionController> compController_;
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
+
+    uint32_t mainFrameId_ = 0;
+    std::vector<SubframeEntry> subframes_;
+    std::vector<uint32_t> cachedRendererPids_;
 
     EventRegistrationToken tokNavStarting_{};
     EventRegistrationToken tokNavCompleted_{};
@@ -232,6 +250,7 @@ private:
     EventRegistrationToken tokWindowClose_{};
     EventRegistrationToken tokWebMessage_{};
     EventRegistrationToken tokFrameCreated_{};
+    EventRegistrationToken tokPermissionRequested_{};
     EventRegistrationToken tokAudioChanged_{};
     EventRegistrationToken tokMutedChanged_{};
     EventRegistrationToken tokZoomChanged_{};
@@ -241,6 +260,7 @@ private:
     EventRegistrationToken tokCursorChanged_{};
     bool hasAudioEvents_ = false;
     bool hasFrameCreated_ = false;
+    bool hasPermissionEvent_ = false;
 #endif
 };
 

@@ -89,13 +89,16 @@ void CrashCount::reset() noexcept {
 }
 
 Tab::Tab(uint64_t id, bool isPrivate)
-    : id_(id), isPrivate_(isPrivate), dnsRetry_(id) {}
+    : id_(id), isPrivate_(isPrivate), privateRootId_(isPrivate ? id : 0), dnsRetry_(id) {}
 
 void Tab::setCustomName(std::optional<std::string> name) { customName_ = std::move(name); }
 
-void Tab::setPin(std::optional<std::string> pinId, std::optional<std::string> pinTitle) {
+void Tab::setPin(std::optional<std::string> pinId,
+                 std::optional<std::string> pinTitle,
+                 std::optional<std::string> pinHomeUrl) {
     pinId_ = std::move(pinId);
     pinTitle_ = std::move(pinTitle);
+    pinHomeUrl_ = std::move(pinHomeUrl);
 }
 
 void Tab::setGroupId(std::optional<std::string> groupId) { groupId_ = std::move(groupId); }
@@ -107,7 +110,8 @@ std::string Tab::label() const {
     if (internalPage_.has_value()) {
         return internalPage_->title;
     }
-    if (pinId_.has_value() && asleep_ && pinTitle_.has_value() && !pinTitle_->empty()) {
+    if (pinId_.has_value() && asleep_ && pinTitle_.has_value() && !pinTitle_->empty() &&
+        (!pinHomeUrl_.has_value() || pinHomeUrl_->empty() || url_ == *pinHomeUrl_)) {
         return *pinTitle_;
     }
     if (isPopup_) {
@@ -148,7 +152,10 @@ void Tab::markSleep(std::shared_ptr<KeptPicture> cover) {
     painted_ = false;
     playingAudio_ = false;
     cameraOrMicActive_ = false;
+    hasUnsavedDraft_ = false;
+    userClickedPlay_ = false;
     cover_ = std::move(cover);
+    ++coverVersion_;
 }
 
 void Tab::beginWake() noexcept {
@@ -157,14 +164,26 @@ void Tab::beginWake() noexcept {
 }
 
 void Tab::onNavigationStarted(std::string_view targetUrl) {
+    const bool sameWakeTarget = (!url_.empty() && url_ == targetUrl && cover_ != nullptr && !painted_);
     url_ = std::string(targetUrl);
     asleep_ = false;
-    cover_.reset();
-    internalPage_.reset();
-    failure_.reset();
-    failedUrl_.clear();
+    if (!sameWakeTarget) {
+        cover_.reset();
+        ++coverVersion_;
+    }
+    if (internalPage_.has_value()) {
+        behind_ = std::move(internalPage_);
+        internalPage_.reset();
+    }
+    if (!dnsRetry_.isPending() || failedUrl_ != url_) {
+        failure_.reset();
+        failedUrl_.clear();
+    }
     dead_ = false;
     painted_ = false;
+    hasUnsavedDraft_ = false;
+    userClickedPlay_ = false;
+    showsPDF_ = false;
     loading_ = true;
 }
 
@@ -173,6 +192,7 @@ void Tab::onNavigationCommitted(std::string_view committedUrl) {
     url_ = committedUrl_;
     ++documentGeneration_;
     painted_ = false;
+    hasUnsavedDraft_ = false;
     failure_.reset();
     failedUrl_.clear();
     dead_ = false;
@@ -237,7 +257,8 @@ double Tab::applyRememberedZoom(const core::PrefsStore& store, double defaultZoo
 }
 
 void Tab::setReadingProgress(double progress) noexcept {
-    readingProgress_ = std::clamp(progress, 0.0, 1.0);
+    const double clamped = std::clamp(progress, 0.0, 1.0);
+    readingProgress_ = std::round(clamped * 100.0) / 100.0;
 }
 
 void Tab::showInternalPage(const InternalPageRef& next, bool stepping) {
@@ -296,6 +317,15 @@ bool Tab::stepInternalForward() {
     ahead_.pop_back();
     title_ = internalPage_->title;
     return true;
+}
+
+std::optional<InternalPageRef> Tab::takeBehindInternalPage() {
+    if (!behind_.has_value()) {
+        return std::nullopt;
+    }
+    auto out = std::move(behind_);
+    behind_.reset();
+    return out;
 }
 
 bool Tab::recoverFromCrash(PageEndReason reason, CrashCount::Clock::time_point now) {

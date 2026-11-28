@@ -82,15 +82,16 @@ public:
 
     // --- Navigation & View Actions ---
     void navigate(uint64_t id, std::string_view url);
-    void reload(uint64_t id);
+    void reload(uint64_t id, bool preserveFailure = false);
     void stop(uint64_t id);
-    bool goBack(uint64_t id);
+    bool goBack(uint64_t id, bool allowSwipeBackClose = true);
     bool goForward(uint64_t id);
     bool zoomIn(uint64_t id);
     bool zoomOut(uint64_t id);
     bool resetZoom(uint64_t id);
     bool toggleMute(uint64_t id);
     void exitDomFullScreen(uint64_t id);
+    void clearTabCover(uint64_t id);
 
     // --- Sleep / Wake / Tick ---
     void wakeTab(uint64_t id);
@@ -126,6 +127,9 @@ private:
     void detachHost(uint64_t id);
     void wireHostCallbacks(uint64_t tabId, WebViewHost& host);
     void notifyTabUpdated(const Tab& tab);
+    void disarmSleepRestoreScripts(uint64_t tabId);
+    void startNextSleep();
+    bool isHostKeptAwake(std::string_view url) const;
     void sweepSleepCandidates(double nowSeconds, MemoryPressure pressure);
     double nowWallSeconds() const noexcept;
 
@@ -149,7 +153,11 @@ private:
     ProcessWatchdog watchdog_;
 
     std::unordered_map<uint64_t, Clock::time_point> wakeVerifyDeadlines_;
+    std::unordered_map<uint64_t, Clock::time_point> coverFailsafeDeadlines_;
     std::unordered_map<uint64_t, bool> sleepInFlight_;
+    std::vector<uint64_t> sleepQueue_;
+    uint64_t sleepSeqTabId_ = 0;
+    Clock::time_point sleepSeqDeadline_{};
     Clock::time_point lastSleepSweep_{};
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

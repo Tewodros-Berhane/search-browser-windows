@@ -320,6 +320,18 @@ double SleepScheduler::waitForPressure(double normalWaitSeconds, MemoryPressure 
 
 MemoryPressure SleepScheduler::querySystemMemoryPressure() noexcept {
 #ifdef _WIN32
+    static const HANDLE lowMemEvent = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+    if (lowMemEvent) {
+        BOOL signaled = FALSE;
+        if (QueryMemoryResourceNotification(lowMemEvent, &signaled) && signaled) {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms) && ms.dwMemoryLoad >= 92) {
+                return MemoryPressure::Critical;
+            }
+            return MemoryPressure::Warning;
+        }
+    }
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {

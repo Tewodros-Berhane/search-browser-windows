@@ -1,5 +1,6 @@
 #include "engine/TabManager.hpp"
 
+#include "core/Motion.hpp"
 #include "core/PrefsStore.hpp"
 #include "engine/DNSRetry.hpp"
 
@@ -46,7 +47,7 @@ TabManager::TabManager(core::Preferences& prefs,
                        std::function<void(std::function<void()>)> uiDispatch)
     : prefs_(prefs),
       uiDispatch_(std::move(uiDispatch)),
-      loadTurns_(static_cast<int>(LoadTurns::concurrencyLimit(std::nullopt))) {
+      loadTurns_(static_cast<int>(LoadTurns::concurrencyLimit(prefs.store().getInt("load.turns")))) {
     auto life = alive_;
     dnsCoordinator_.startNetworkMonitor(
         [this, life]() {
@@ -56,7 +57,7 @@ TabManager::TabManager(core::Preferences& prefs,
                     t->dnsRetry().onNetworkChanged(
                         t->id() == activeTabId_,
                         t->failedUrl(),
-                        [this](uint64_t tid) { reload(tid); });
+                        [this](uint64_t tid) { reload(tid, true); });
                 }
             }
         },
@@ -123,6 +124,11 @@ uint64_t TabManager::newTab(std::string_view url, const NewTabOptions& opts) {
     auto tab = std::make_unique<Tab>(id, opts.isPrivate);
     tab->setPopup(opts.asPopup);
     tab->setOpenerTabId(opts.openerTabId);
+    if (opts.isPrivate && opts.openerTabId != 0) {
+        if (const Tab* op = findTab(opts.openerTabId); op && op->isPrivate() && op->privateRootId() != 0) {
+            tab->setPrivateRootId(op->privateRootId());
+        }
+    }
     tab->setPin(opts.pinId, opts.pinTitle);
     tab->setGroupId(opts.groupId);
     tab->touch(nowWallSeconds());
@@ -132,13 +138,16 @@ uint64_t TabManager::newTab(std::string_view url, const NewTabOptions& opts) {
     }
 
     const size_t idx = insertIndexFor(opts);
+    Tab* rawTab = tab.get();
     tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(idx), std::move(tab));
 
     if (opts.select) {
         selectTab(id);
     } else {
         const bool isLazy = opts.lazyOverride.value_or(prefs_.lazyTabs());
-        if (!isLazy && !url.empty() && url != "about:blank" && hwnd_) {
+        if (isLazy && !url.empty() && url != "about:blank") {
+            rawTab->markSleep(nullptr);
+        } else if (!isLazy && !url.empty() && url != "about:blank" && hwnd_) {
             loadTurns_.start(
                 id,
                 false,
@@ -158,7 +167,7 @@ uint64_t TabManager::restoreTab(std::string_view url,
     const uint64_t id = nextTabId_++;
     auto tab = std::make_unique<Tab>(id, opts.isPrivate);
     tab->setCustomName(opts.customName);
-    tab->setPin(opts.pinId, opts.pinTitle);
+    tab->setPin(opts.pinId, opts.pinTitle, url.empty() ? std::nullopt : std::optional<std::string>(std::string(url)));
     tab->setGroupId(opts.groupId);
     if (opts.touchedSeconds > 0.0) {
         tab->touch(opts.touchedSeconds);
@@ -167,6 +176,7 @@ uint64_t TabManager::restoreTab(std::string_view url,
         tab->onNavigationStarted(url);
         tab->onNavigationCommitted(url);
         tab->setLoading(false);
+        tab->markSleep(nullptr);
     }
     if (!title.empty()) {
         tab->onTitleChanged(title);
@@ -255,7 +265,12 @@ bool TabManager::closeTab(uint64_t id) {
     detachHost(id);
     loadTurns_.cancel(id, [this](uint64_t tid) { return tid == activeTabId_; });
     wakeVerifyDeadlines_.erase(id);
+    coverFailsafeDeadlines_.erase(id);
     sleepInFlight_.erase(id);
+    sleepQueue_.erase(std::remove(sleepQueue_.begin(), sleepQueue_.end(), id), sleepQueue_.end());
+    if (sleepSeqTabId_ == id) {
+        sleepSeqTabId_ = 0;
+    }
 
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
     mruHistory_.erase(std::remove(mruHistory_.begin(), mruHistory_.end(), id), mruHistory_.end());
@@ -313,17 +328,30 @@ void TabManager::navigate(uint64_t id, std::string_view url) {
     notifyTabUpdated(*tab);
 }
 
-void TabManager::reload(uint64_t id) {
+void TabManager::reload(uint64_t id, bool preserveFailure) {
     Tab* tab = findTab(id);
     if (!tab) return;
     if (tab->isBlank()) return;
-    if (tab->isDead() || !hostFor(id)) {
+    const std::string retryUrl = tab->failedUrl();
+    if (!preserveFailure) {
+        tab->setFailure(std::nullopt);
+    }
+    auto* host = hostFor(id);
+    if (tab->isDead() || !host || !host->isReady()) {
+        detachHost(id);
         tab->beginWake();
+        if (!retryUrl.empty() && retryUrl != tab->url()) {
+            tab->onNavigationStarted(retryUrl);
+        }
         if (hwnd_) wakeTab(id);
+        notifyTabUpdated(*tab);
         return;
     }
-    tab->setFailure(std::nullopt);
-    hostFor(id)->reload();
+    if (!retryUrl.empty()) {
+        host->navigate(utf8ToWide(retryUrl));
+    } else {
+        host->reload();
+    }
     notifyTabUpdated(*tab);
 }
 
@@ -337,10 +365,24 @@ void TabManager::stop(uint64_t id) {
     notifyTabUpdated(*tab);
 }
 
-bool TabManager::goBack(uint64_t id) {
+bool TabManager::goBack(uint64_t id, bool allowSwipeBackClose) {
     Tab* tab = findTab(id);
     if (!tab) return false;
     if (tab->stepInternalBack()) {
+        notifyTabUpdated(*tab);
+        return true;
+    }
+    if (auto behind = tab->takeBehindInternalPage()) {
+        detachHost(id);
+        tab->showInternalPage(*behind, false);
+        notifyTabUpdated(*tab);
+        return true;
+    }
+    if (tab->failureMessage().has_value() && !tab->committedUrl().empty()) {
+        tab->setFailure(std::nullopt);
+        if (auto* host = hostFor(id)) {
+            host->setVisible(id == activeTabId_);
+        }
         notifyTabUpdated(*tab);
         return true;
     }
@@ -348,12 +390,15 @@ bool TabManager::goBack(uint64_t id) {
         host->goBack();
         return true;
     }
-    if (prefs_.swipeBackCloses() && tab->openerTabId() != 0 && !tab->pinId().has_value()) {
+    if (allowSwipeBackClose && prefs_.swipeBackCloses() && tab->openerTabId() != 0 &&
+        !tab->isPopup() && !tab->pinId().has_value()) {
         const uint64_t opener = tab->openerTabId();
-        closeTab(id);
         if (findTab(opener)) {
+            mruHistory_.erase(std::remove(mruHistory_.begin(), mruHistory_.end(), opener), mruHistory_.end());
+            mruHistory_.push_back(opener);
             selectTab(opener);
         }
+        closeTab(id);
         return true;
     }
     return false;
@@ -417,12 +462,24 @@ void TabManager::exitDomFullScreen(uint64_t id) {
     }
 }
 
+void TabManager::clearTabCover(uint64_t id) {
+    coverFailsafeDeadlines_.erase(id);
+    if (Tab* t = findTab(id); t && t->cover()) {
+        t->setPainted(true);
+        t->clearCover();
+        notifyTabUpdated(*t);
+    }
+}
+
 void TabManager::wakeTab(uint64_t id) {
     Tab* tab = findTab(id);
     if (!tab) return;
     tab->beginWake();
     if (tab->isBlank()) return;
 
+    if (tab->cover() != nullptr) {
+        coverFailsafeDeadlines_[id] = Clock::now() + std::chrono::milliseconds(4000);
+    }
     if (auto* existing = hostFor(id)) {
         existing->resume();
         existing->setVisible(id == activeTabId_);
@@ -431,6 +488,7 @@ void TabManager::wakeTab(uint64_t id) {
     if (!hwnd_) {
         return;
     }
+    tab->setLoading(true);
     createAndAttachHost(*tab);
     wakeVerifyDeadlines_[id] = Clock::now() + std::chrono::milliseconds(1500);
 }
@@ -443,7 +501,7 @@ void TabManager::createAndAttachHost(Tab& tab) {
     WebViewHost::Config cfg;
     cfg.userDataFolder = userDataFolder_;
     cfg.isPrivate = tab.isPrivate();
-    cfg.privateIsolationId = tab.isPrivate() ? (tab.openerTabId() != 0 ? tab.openerTabId() : tid) : 0;
+    cfg.privateIsolationId = tab.isPrivate() ? (tab.privateRootId() != 0 ? tab.privateRootId() : tid) : 0;
     cfg.initialUrl = tab.url().empty() ? L"about:blank" : utf8ToWide(tab.url());
     cfg.zoomFactor = tab.applyRememberedZoom(prefs_.store(), prefs_.pageZoom());
     cfg.muted = tab.isMuted();
@@ -451,6 +509,7 @@ void TabManager::createAndAttachHost(Tab& tab) {
 
     WebViewScriptRegistry::Options sOpts;
     sOpts.fadeScrollbars = cfg.fadeScrollbars;
+    sOpts.backspaceNav = prefs_.backspaceGoesBack();
     if (const auto ss = sleepCache_.sessionRestoreScript(tid)) {
         sOpts.sessionRestoreScript = *ss;
     }
@@ -466,6 +525,15 @@ void TabManager::createAndAttachHost(Tab& tab) {
     WebViewHost* raw = host.get();
     hosts_[tid] = std::move(host);
     raw->initialize(hwnd_, containerVisual_, cfg);
+}
+
+void TabManager::disarmSleepRestoreScripts(uint64_t tabId) {
+    if (auto* host = hostFor(tabId)) {
+        WebViewScriptRegistry::Options opts;
+        opts.fadeScrollbars = prefs_.scrollbarsFade();
+        opts.backspaceNav = prefs_.backspaceGoesBack();
+        host->updateDocumentScripts(WebViewScriptRegistry::buildDefaultScripts(opts));
+    }
 }
 
 void TabManager::detachHost(uint64_t id) {
@@ -500,28 +568,42 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         if (!t) return;
         t->setLoading(false, ok ? 1.0 : 0.0);
         wakeVerifyDeadlines_.erase(tabId);
+        coverFailsafeDeadlines_.erase(tabId);
         loadTurns_.notifyLoadingChanged(tabId, false, [this](uint64_t tid) { return tid == activeTabId_; });
 
         if (ok) {
-            t->onNavigationCommitted(t->url());
+            if (t->committedUrl() != t->url() && !t->url().empty() && t->url() != "about:blank") {
+                t->onNavigationCommitted(t->url());
+            } else {
+                t->setFailure(std::nullopt);
+                t->dnsRetry().stop();
+            }
             t->setPainted(true);
             t->clearCover();
-            sleepCache_.onCommitted(tabId, t->committedUrl());
+            if (sleepCache_.onCommitted(tabId, t->committedUrl())) {
+                disarmSleepRestoreScripts(tabId);
+            }
             if (auto* h = hostFor(tabId)) {
                 const double targetZoom = t->applyRememberedZoom(prefs_.store(), prefs_.pageZoom());
                 h->setZoomFactor(targetZoom);
             }
         } else if (webErrorStatus != 14) { // Ignore COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED (14)
+            t->clearCover();
             const auto err = DNSRetryPolicy::fromWebView2Status(webErrorStatus);
             if (DNSRetryPolicy::isLookupFailure(err)) {
                 const auto msg = t->dnsRetry().failed(
                     t->url(),
                     tabId == activeTabId_,
-                    [](std::string_view) { return false; });
+                    [this](std::string_view hostLower) {
+                        return prefs_.store().contains("zoom." + std::string(hostLower));
+                    });
                 t->setFailure(std::string(msg), t->url());
             } else {
+                t->dnsRetry().stop();
                 t->setFailure(std::string(DNSRetryPolicy::messageForError(err)), t->url());
             }
+        } else {
+            t->clearCover();
         }
         notifyTabUpdated(*t);
     };
@@ -534,11 +616,21 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         notifyTabUpdated(*t);
     };
 
-    cb.onSourceChanged = [this, life, tabId](const std::wstring& urlW, bool) {
+    cb.onSourceChanged = [this, life, tabId](const std::wstring& urlW, bool isNewDoc) {
         if (!*life) return;
         Tab* t = findTab(tabId);
         if (!t) return;
-        t->onNavigationCommitted(wideToUtf8(urlW));
+        const std::string url = wideToUtf8(urlW);
+        if (url.empty() || url == "about:blank") return;
+        if (isNewDoc) {
+            t->onNavigationCommitted(url);
+            if (sleepCache_.onCommitted(tabId, url)) {
+                disarmSleepRestoreScripts(tabId);
+            }
+            if (auto* h = hostFor(tabId)) {
+                h->setZoomFactor(t->applyRememberedZoom(prefs_.store(), prefs_.pageZoom()));
+            }
+        }
         notifyTabUpdated(*t);
     };
 
@@ -566,6 +658,21 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         notifyTabUpdated(*t);
     };
 
+    cb.onCallCaptureChanged = [this, life, tabId](bool active) {
+        if (!*life) return;
+        Tab* t = findTab(tabId);
+        if (!t) return;
+        t->setActiveCallCapture(active);
+        notifyTabUpdated(*t);
+    };
+
+    cb.onFirstInputOrInteract = [this, life, tabId]() {
+        if (!*life) return;
+        if (Tab* t = findTab(tabId); t && t->cover() != nullptr && !t->isPainted()) {
+            clearTabCover(tabId);
+        }
+    };
+
     cb.onFullScreenChanged = [this, life](bool fs) {
         if (!*life) return;
         if (callbacks_.onPageFullScreenChanged) {
@@ -589,17 +696,27 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         }
         Tab* t = findTab(tabId);
         if (!t) return;
-        if (t->recoverFromCrash(reason)) {
-            reload(tabId);
+        detachHost(tabId);
+        if (tabId == activeTabId_) {
+            if (t->recoverFromCrash(reason)) {
+                reload(tabId);
+            } else {
+                notifyTabUpdated(*t);
+            }
         } else {
+            // Delay recovery of background tabs until shown (`Dialogs.swift:413-418`)
+            t->setStale(true);
             notifyTabUpdated(*t);
         }
     };
 
     cb.onNewWindowRequested = [this, life, tabId](const std::wstring& urlW,
-                                                  bool,
+                                                  bool userInitiated,
                                                   const WebViewHost::WindowFeaturesInfo& wf) -> bool {
         if (!*life) return true;
+        if (!userInitiated) {
+            return true;
+        }
         const std::string url = wideToUtf8(urlW);
         NewTabOptions opts;
         opts.select = true;
@@ -614,7 +731,9 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
 
     cb.onWindowCloseRequested = [this, life, tabId]() {
         if (!*life) return;
-        closeTab(tabId);
+        if (const Tab* t = findTab(tabId); t && t->openerTabId() != 0) {
+            closeTab(tabId);
+        }
     };
 
     cb.onWebMessageReceived = [this, life, tabId](const std::wstring& jsonW) {
@@ -628,11 +747,33 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
                 if (Tab* t = findTab(tabId)) {
                     t->setReadingProgress(msg.value("progress", 0.0));
                 }
+            } else if (type == "search.drafts") {
+                if (Tab* t = findTab(tabId)) {
+                    t->setHasUnsavedDraft(msg.value("has", false));
+                }
+            } else if (type == "search.backspace") {
+                if (prefs_.backspaceGoesBack()) {
+                    goBack(tabId, false);
+                }
+            } else if (type == "search.scroll") {
+                if (Tab* t = findTab(tabId)) {
+                    const std::string kind = msg.value("kind", "");
+                    const std::string side = msg.value("side", "");
+                    if (kind == "free" && !side.empty()) {
+                        SwipePull pull;
+                        pull.back = (side == "left");
+                        pull.armed = true;
+                        t->setPull(std::move(pull));
+                    } else if (kind == "taken") {
+                        t->setPull(std::nullopt);
+                    }
+                }
             } else if (type == "search.middleLink") {
                 const std::string linkUrl = msg.value("url", "");
-                if (!linkUrl.empty()) {
+                const auto scheme = DNSRetryPolicy::parseUrl(linkUrl).schemeLower;
+                if (scheme == "http" || scheme == "https") {
                     NewTabOptions opts;
-                    opts.select = false;
+                    opts.select = msg.value("shift", false);
                     opts.openerTabId = tabId;
                     if (const Tab* src = findTab(tabId)) opts.isPrivate = src->isPrivate();
                     newTab(linkUrl, opts);
@@ -658,6 +799,19 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
     host.setCallbacks(std::move(cb));
 }
 
+bool TabManager::isHostKeptAwake(std::string_view url) const {
+    const std::string host = DNSRetryPolicy::parseUrl(url).hostLower;
+    if (host.empty()) {
+        return false;
+    }
+    for (const auto& site : prefs_.awakeSites()) {
+        if (site == host) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TabManager::beginSleepTab(uint64_t id) {
     Tab* tab = findTab(id);
     WebViewHost* host = hostFor(id);
@@ -665,43 +819,90 @@ void TabManager::beginSleepTab(uint64_t id) {
         return;
     }
     const bool visible = (id == activeTabId_);
+    tab->setKeptAwake(isHostKeptAwake(tab->url()));
     if (SleepScheduler::evaluateAwakeReason(tab->toSleepState(visible, false, false)) != AwakeReason::None) {
         return;
     }
 
     sleepInFlight_[id] = true;
+    sleepSeqTabId_ = id;
+    sleepSeqDeadline_ = Clock::now() + std::chrono::milliseconds(3000);
     const uint64_t gen = tab->documentGeneration();
+    const double initialTouched = tab->touchedSeconds();
     auto life = alive_;
 
-    // Step 1: Verify PageDrafts before capturing preview (`Sleep.swift:247-270`)
-    host->executeScript(
-        utf8ToWide(PageDrafts::queryUnsavedExpression()),
-        [this, life, id, gen](HRESULT, const std::wstring& draftRes) {
-            if (!*life) return;
-            if (draftRes == L"true") {
-                sleepInFlight_.erase(id);
-                if (Tab* t = findTab(id)) t->setHasUnsavedDraft(true);
-                return;
-            }
-            WebViewHost* h = hostFor(id);
-            Tab* t = findTab(id);
-            if (!h || !t || t->documentGeneration() != gen || id == activeTabId_) {
-                sleepInFlight_.erase(id);
-                return;
-            }
+    auto finishAttempt = [this](uint64_t tid) {
+        sleepInFlight_.erase(tid);
+        if (sleepSeqTabId_ == tid) {
+            sleepSeqTabId_ = 0;
+            startNextSleep();
+        }
+    };
 
-            // Step 2: Capture JPEG cover thumbnail before detaching
-            h->capturePreviewJpeg([this, life, id, gen](std::vector<uint8_t> jpeg) {
+    // Step 1: Verify PageDrafts across all frames before capturing (`Sleep.swift:247-270`)
+    host->queryAnyFrameTrue(
+        utf8ToWide(PageDrafts::queryUnsavedExpression()),
+        [this, life, id, gen, initialTouched, finishAttempt](bool hasDraftBefore) {
+            if (!*life) return;
+            Tab* t = findTab(id);
+            WebViewHost* h = hostFor(id);
+            if (!t || !h || t->documentGeneration() != gen || id == activeTabId_) {
+                finishAttempt(id);
+                return;
+            }
+            if (hasDraftBefore) {
+                t->setHasUnsavedDraft(true);
+                finishAttempt(id);
+                return;
+            }
+            t->setHasUnsavedDraft(false);
+
+            // Step 2: Capture KeptSession & KeptPlace (`Sleep.swift:256-267`)
+            const bool isPriv = t->isPrivate();
+            h->executeScript(
+                utf8ToWide(SleepStateCache::readSessionScript()),
+                [this, life, id, isPriv](HRESULT hr, const std::wstring& res) {
+                    if (!*life || FAILED(hr) || res.empty() || res == L"null") return;
+                    sleepCache_.storeSession(id, isPriv, wideToUtf8(res));
+                });
+            h->executeScript(
+                utf8ToWide(SleepStateCache::readPlaceScript()),
+                [this, life, id](HRESULT hr, const std::wstring& res) {
+                    if (!*life || FAILED(hr) || res.empty() || res == L"null") return;
+                    sleepCache_.storePlace(id, wideToUtf8(res));
+                });
+
+            // Step 3: Capture JPEG cover thumbnail before double-checking PageDrafts
+            h->capturePreviewJpeg([this, life, id, gen, initialTouched, finishAttempt](std::vector<uint8_t> jpeg) {
                 if (!*life) return;
-                sleepInFlight_.erase(id);
-                Tab* tNow = findTab(id);
-                if (!tNow || tNow->documentGeneration() != gen || id == activeTabId_) {
+                Tab* tMid = findTab(id);
+                WebViewHost* hMid = hostFor(id);
+                if (!tMid || !hMid || tMid->documentGeneration() != gen || id == activeTabId_) {
+                    finishAttempt(id);
                     return;
                 }
-                if (SleepScheduler::evaluateAwakeReason(tNow->toSleepState(false, false, false)) != AwakeReason::None) {
-                    return;
-                }
-                sleepTabNow(id, jpeg);
+                hMid->queryAnyFrameTrue(
+                    utf8ToWide(PageDrafts::queryUnsavedExpression()),
+                    [this, life, id, gen, initialTouched, finishAttempt, jpeg = std::move(jpeg)](bool hasDraftAfter) {
+                        if (!*life) return;
+                        Tab* tNow = findTab(id);
+                        if (!tNow || tNow->documentGeneration() != gen ||
+                            tNow->touchedSeconds() != initialTouched || id == activeTabId_) {
+                            finishAttempt(id);
+                            return;
+                        }
+                        if (hasDraftAfter) {
+                            tNow->setHasUnsavedDraft(true);
+                            finishAttempt(id);
+                            return;
+                        }
+                        if (SleepScheduler::evaluateAwakeReason(tNow->toSleepState(false, false, false)) != AwakeReason::None) {
+                            finishAttempt(id);
+                            return;
+                        }
+                        sleepTabNow(id, jpeg);
+                        finishAttempt(id);
+                    });
             });
         });
 }
@@ -724,9 +925,26 @@ void TabManager::sleepTabNow(uint64_t id, const std::vector<uint8_t>& coverJpeg)
     notifyTabUpdated(*tab);
 }
 
+void TabManager::startNextSleep() {
+    if (sleepSeqTabId_ != 0) {
+        return;
+    }
+    while (!sleepQueue_.empty()) {
+        const uint64_t nextId = sleepQueue_.front();
+        sleepQueue_.erase(sleepQueue_.begin());
+        if (findTab(nextId) && hostFor(nextId) && nextId != activeTabId_) {
+            beginSleepTab(nextId);
+            if (sleepSeqTabId_ != 0) {
+                return;
+            }
+        }
+    }
+}
+
 void TabManager::updateScrollbarsPref(bool fade) {
     WebViewScriptRegistry::Options opts;
     opts.fadeScrollbars = fade;
+    opts.backspaceNav = prefs_.backspaceGoesBack();
     const auto scripts = WebViewScriptRegistry::buildDefaultScripts(opts);
     const auto liveJs = WebViewScriptRegistry::scrollbarsScript(fade);
     for (auto& [_, host] : hosts_) {
@@ -742,8 +960,28 @@ void TabManager::tick(Clock::time_point now, std::optional<MemoryPressure> press
 
     for (const auto& t : tabs_) {
         if (t && t->dnsRetry().isPending()) {
-            t->dnsRetry().tick(now, t->id() == activeTabId_, t->failedUrl(), [this](uint64_t tid) { reload(tid); });
+            t->dnsRetry().tick(now, t->id() == activeTabId_, t->failedUrl(),
+                               [this](uint64_t tid) { reload(tid, true); });
         }
+    }
+
+    // 4s wake cover failsafe (`Tab.swift:2181`)
+    for (auto it = coverFailsafeDeadlines_.begin(); it != coverFailsafeDeadlines_.end();) {
+        if (now >= it->second) {
+            const uint64_t tid = it->first;
+            it = coverFailsafeDeadlines_.erase(it);
+            clearTabCover(tid);
+        } else {
+            ++it;
+        }
+    }
+
+    // 3s per-tab sleep capture timeout (`Sleep.swift:125-145`)
+    if (sleepSeqTabId_ != 0 && now >= sleepSeqDeadline_) {
+        const uint64_t stuckId = sleepSeqTabId_;
+        sleepInFlight_.erase(stuckId);
+        sleepSeqTabId_ = 0;
+        startNextSleep();
     }
 
     // 1.5s post-wake loadAndVerify check (`Tab.swift:2030`)
@@ -776,22 +1014,23 @@ void TabManager::tick(Clock::time_point now, std::optional<MemoryPressure> press
     }
 
     const MemoryPressure pressure = pressureOverride.value_or(SleepScheduler::querySystemMemoryPressure());
-    const bool savingPower = prefs_.lightMotion() && !FrameRatePolicy::isOnAcPower();
-    const double baseWait = SleepScheduler::effectiveSleepAfter(prefs_.sleepPace(), savingPower);
+    const bool savingPower = motion::querySystemPolicy(false, prefs_.lightMotion()).light;
+    const auto sleepOverride = prefs_.store().getDouble("sleep.after");
+    const double baseWait = SleepScheduler::effectiveSleepAfter(prefs_.sleepPace(), savingPower, sleepOverride);
     const double effWait = SleepScheduler::waitForPressure(baseWait, pressure);
     const double pollSec = SleepScheduler::pollIntervalSeconds(effWait);
 
     if (lastSleepSweep_.time_since_epoch().count() == 0 ||
-        std::chrono::duration<double>(now - lastSleepSweep_).count() >= pollSec ||
-        pressure != MemoryPressure::None) {
+        std::chrono::duration<double>(now - lastSleepSweep_).count() >= pollSec) {
         lastSleepSweep_ = now;
         sweepSleepCandidates(steadyNowSeconds(now), pressure);
     }
 }
 
 void TabManager::sweepSleepCandidates(double nowSeconds, MemoryPressure pressure) {
-    const bool savingPower = prefs_.lightMotion() && !FrameRatePolicy::isOnAcPower();
-    const double baseWait = SleepScheduler::effectiveSleepAfter(prefs_.sleepPace(), savingPower);
+    const bool savingPower = motion::querySystemPolicy(false, prefs_.lightMotion()).light;
+    const auto sleepOverride = prefs_.store().getDouble("sleep.after");
+    const double baseWait = SleepScheduler::effectiveSleepAfter(prefs_.sleepPace(), savingPower, sleepOverride);
     const double waitSec = SleepScheduler::waitForPressure(baseWait, pressure);
 
     // Check active call-hold exemption or opener retention (`Stage.swift:361-371`)
@@ -800,22 +1039,30 @@ void TabManager::sweepSleepCandidates(double nowSeconds, MemoryPressure pressure
         activeOpener = act->openerTabId();
     }
 
+    std::vector<SleepTabState> states;
+    states.reserve(tabs_.size());
     for (const auto& t : tabs_) {
         if (!t) continue;
+        t->setKeptAwake(isHostKeptAwake(t->url()));
         const bool visible = (t->id() == activeTabId_);
         const bool isOpenerOfVisible = (activeOpener != 0 && t->id() == activeOpener);
-        const SleepTabState st = t->toSleepState(visible, false, false, isOpenerOfVisible, false);
-        if (SleepScheduler::evaluateAwakeReason(st) != AwakeReason::None) {
-            continue;
+        states.push_back(t->toSleepState(visible, false, false, isOpenerOfVisible, false));
+    }
+
+    const auto picked = SleepScheduler::selectTabsToSleep(states, nowSeconds, waitSec);
+    if (!hwnd_) {
+        for (uint64_t tid : picked) {
+            sleepTabNow(tid);
         }
-        if ((nowSeconds - t->touchedSeconds()) >= waitSec) {
-            if (hwnd_) {
-                beginSleepTab(t->id());
-            } else {
-                sleepTabNow(t->id());
-            }
+        return;
+    }
+    for (uint64_t tid : picked) {
+        if (tid != sleepSeqTabId_ && !sleepInFlight_[tid] &&
+            std::find(sleepQueue_.begin(), sleepQueue_.end(), tid) == sleepQueue_.end()) {
+            sleepQueue_.push_back(tid);
         }
     }
+    startNextSleep();
 }
 
 void TabManager::notifyTabUpdated(const Tab& tab) {

@@ -121,12 +121,13 @@ std::wstring WebViewScriptRegistry::frameZoomScript() {
   const sheet = new CSSStyleSheet();
   const fix = () => {
     if (!innerWidth || !innerHeight) return;
-    removeEventListener('resize', fix);
     const root = document.documentElement;
     if (!root) return;
     const laid = root.offsetWidth;
+    if (!laid) return;
+    removeEventListener('resize', fix);
     const drawn = root.getBoundingClientRect().width;
-    if (!laid || !drawn || Math.abs(drawn / laid - 1) <= 0.004) return;
+    if (!drawn || Math.abs(drawn / laid - 1) <= 0.004) return;
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
     requestAnimationFrame(() => {
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== sheet);
@@ -160,7 +161,7 @@ std::wstring WebViewScriptRegistry::keptScrollScript() {
 
 std::wstring WebViewScriptRegistry::swipeWatchScript() {
     // Port of Sources/Search/Swipe.swift adapted to WebView2 postMessage:
-    // tracks edge resting state, root/element overscroll-behavior-x/y, pinch viewport panning,
+    // tracks horizontal edge resting state, root/element overscroll-behavior-x/y, pinch panning,
     // 100ms throttled taken signal, and 50ms defaultPrevented check for canvases/maps.
     return LR"JS((() => {
   if (window.__searchSwipeWatch) return;
@@ -171,10 +172,18 @@ std::wstring WebViewScriptRegistry::swipeWatchScript() {
     } catch {}
   };
   const restAt = new WeakMap();
+  const lastPos = new WeakMap();
   addEventListener('scroll', (e) => {
     const t = e.target === document ? document.documentElement : e.target;
-    if (t && t.nodeType === 1) restAt.set(t, performance.now());
+    if (!t || t.nodeType !== 1) return;
+    const x = t.scrollLeft || 0;
+    const prev = lastPos.get(t);
+    lastPos.set(t, x);
+    if (prev !== undefined && Math.abs(x - prev) >= 1) {
+      restAt.set(t, performance.now());
+    }
   }, { passive: true, capture: true });
+  const held = (v) => v === 'none' || v === 'contain';
   const atEdge = (start, dx) => {
     let el = start && start.nodeType !== 1 ? start.parentElement : start;
     const now = performance.now();
@@ -182,7 +191,7 @@ std::wstring WebViewScriptRegistry::swipeWatchScript() {
       if (el.scrollWidth <= el.clientWidth + 1) continue;
       const st = getComputedStyle(el);
       if (st.overflowX !== 'auto' && st.overflowX !== 'scroll' && st.overflowX !== 'overlay') continue;
-      if (st.overscrollBehaviorX === 'none' || st.overscrollBehaviorX === 'contain') return false;
+      if (held(st.overscrollBehaviorX) && !held(st.overscrollBehaviorY)) return false;
       const rested = restAt.get(el);
       if (rested && now - rested < 400) return false;
       if (dx < 0 && el.scrollLeft > 0) return false;
@@ -194,7 +203,7 @@ std::wstring WebViewScriptRegistry::swipeWatchScript() {
       if (dx > 0 && vv.offsetLeft + vv.width < innerWidth - 1) return false;
     }
     const rootStyle = document.documentElement ? getComputedStyle(document.documentElement) : null;
-    if (rootStyle && (rootStyle.overscrollBehaviorX === 'none' || rootStyle.overscrollBehaviorX === 'contain')) {
+    if (rootStyle && held(rootStyle.overscrollBehaviorX) && !held(rootStyle.overscrollBehaviorY)) {
       return false;
     }
     return true;
@@ -204,11 +213,6 @@ std::wstring WebViewScriptRegistry::swipeWatchScript() {
   addEventListener('wheel', (e) => {
     if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || e.deltaX === 0) return;
     const side = e.deltaX < 0 ? 'left' : 'right';
-    const rootStyle = document.documentElement ? getComputedStyle(document.documentElement) : null;
-    if (rootStyle && rootStyle.overscrollBehaviorX !== 'none' &&
-        (rootStyle.overscrollBehaviorY === 'none' || rootStyle.overscrollBehaviorY === 'contain')) {
-      // Allow horizontal back/forward when only vertical overscroll is locked on root.
-    }
     if (!atEdge(e.target, e.deltaX)) {
       const now = performance.now();
       if (now - lastTaken >= 100) {
@@ -227,7 +231,7 @@ std::wstring WebViewScriptRegistry::swipeWatchScript() {
 }
 
 std::wstring WebViewScriptRegistry::scrollRelayScript() {
-    // Port of ScrollRelay (Tab.swift:2670-2705): posts normalized vertical reading progress (0..1).
+    // Port of ScrollRelay (Tab.swift:2670-2705): posts normalized progress (0..1) and viewport screens.
     return LR"JS((() => {
   if (window !== window.top || window.__searchScrollRelay) return;
   window.__searchScrollRelay = true;
@@ -236,10 +240,12 @@ std::wstring WebViewScriptRegistry::scrollRelayScript() {
     queued = false;
     const doc = document.documentElement;
     if (!doc) return;
-    const span = Math.max(0, doc.scrollHeight - innerHeight);
+    const h = Math.max(1, innerHeight);
+    const span = Math.max(0, doc.scrollHeight - h);
     const p = span > 0 ? Math.min(1, Math.max(0, scrollY / span)) : 0;
+    const sc = span > 0 ? Math.round((scrollY / h) * 10) / 10 : 0;
     try {
-      window.chrome?.webview?.postMessage({ type: 'search.scrollProgress', progress: p });
+      window.chrome?.webview?.postMessage({ type: 'search.scrollProgress', progress: p, screens: sc });
     } catch {}
   };
   addEventListener('scroll', () => {
@@ -248,25 +254,75 @@ std::wstring WebViewScriptRegistry::scrollRelayScript() {
       requestAnimationFrame(emit);
     }
   }, { passive: true });
+  if (document.readyState !== 'loading') emit();
+  else addEventListener('DOMContentLoaded', emit, { once: true });
 })();)JS";
 }
 
 std::wstring WebViewScriptRegistry::middleRelayScript() {
-    // Port of MiddleRelay (Tab.swift:2584-2665): intercepts middle-click on links for lazy background open.
+    // Port of MiddleRelay (Tab.swift:2589-2671): main-frame middle/Ctrl-click link relay respecting defaultPrevented.
     return LR"JS((() => {
-  if (window.__searchMiddleRelay) return;
+  if (window !== window.top || window.__searchMiddleRelay) return;
   window.__searchMiddleRelay = true;
-  addEventListener('auxclick', (e) => {
-    if (e.button !== 1) return;
+  const linkUrl = (e) => {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    for (const node of path) {
+      if (!node || node.nodeType !== 1) continue;
+      const tag = node.tagName ? node.tagName.toLowerCase() : '';
+      if (tag === 'a' || tag === 'area') {
+        const raw = typeof node.href === 'string' ? node.href : (node.href && node.href.baseVal ? node.href.baseVal : '');
+        if (raw) {
+          try { return new URL(raw, location.href).href; } catch {}
+        }
+      }
+    }
     let el = e.target && e.target.nodeType !== 1 ? e.target.parentElement : e.target;
-    const a = el ? el.closest('a[href]') : null;
-    if (!a || !a.href) return;
+    const a = el ? el.closest('a[href], area[href]') : null;
+    if (a && a.href) {
+      try { return new URL(typeof a.href === 'string' ? a.href : a.href.baseVal, location.href).href; } catch {}
+    }
+    return '';
+  };
+  const onClick = (e) => {
+    if (!e.isTrusted) return;
+    const middle = (e.button === 1);
+    const ctrlLeft = (e.button === 0 && e.ctrlKey && !e.altKey && !e.metaKey);
+    if (!middle && !ctrlLeft) return;
+    const href = linkUrl(e);
+    if (!href) return;
+    setTimeout(() => {
+      if (e.defaultPrevented) return;
+      try {
+        window.chrome?.webview?.postMessage({ type: 'search.middleLink', url: href, shift: !!e.shiftKey });
+      } catch {}
+    }, 0);
+  };
+  addEventListener('auxclick', onClick, { passive: true });
+  addEventListener('click', onClick, { passive: true });
+})();)JS";
+}
+
+std::wstring WebViewScriptRegistry::backspaceNavScript() {
+    // Port of Tab.swift Backspace-to-go-back: ignores Backspace inside editable controls or IME composition.
+    return LR"JS((() => {
+  if (window !== window.top || window.__searchBackspaceNav) return;
+  window.__searchBackspaceNav = true;
+  addEventListener('keydown', (e) => {
+    if (!e.isTrusted || e.isComposing || e.key !== 'Backspace' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+    for (const el of path) {
+      if (!el || el.nodeType !== 1) continue;
+      if (el.isContentEditable) return;
+      const tag = el.tagName ? el.tagName.toLowerCase() : '';
+      if (tag === 'textarea' || tag === 'select') return;
+      if (tag === 'input') {
+        const tp = (el.type || 'text').toLowerCase();
+        if (tp !== 'button' && tp !== 'checkbox' && tp !== 'radio' && tp !== 'submit' && tp !== 'reset') return;
+      }
+    }
     e.preventDefault();
-    e.stopPropagation();
-    try {
-      window.chrome?.webview?.postMessage({ type: 'search.middleLink', url: a.href, shift: !!e.shiftKey });
-    } catch {}
-  }, { capture: true });
+    try { window.chrome?.webview?.postMessage({ type: 'search.backspace' }); } catch {}
+  });
 })();)JS";
 }
 
@@ -316,6 +372,9 @@ std::vector<DocumentScript> WebViewScriptRegistry::buildDefaultScripts(const Opt
     }
     if (options.pageDrafts) {
         out.push_back({"page_drafts", pageDraftsScript()});
+    }
+    if (options.backspaceNav) {
+        out.push_back({"backspace_nav", backspaceNavScript()});
     }
     out.push_back({"scrollbars", scrollbarsScript(options.fadeScrollbars)});
     if (!options.sessionRestoreScript.empty()) {
@@ -559,6 +618,18 @@ void WebViewHost::unregisterEvents() {
         tokWebMessage_ = {};
     }
     if (hasFrameCreated_) {
+        for (auto& sf : subframes_) {
+            if (sf.frame) {
+                if (sf.destroyTok.value) {
+                    sf.frame->remove_Destroyed(sf.destroyTok);
+                }
+                Microsoft::WRL::ComPtr<ICoreWebView2Frame2> f2;
+                if (sf.msgTok.value && SUCCEEDED(sf.frame.As(&f2)) && f2) {
+                    f2->remove_WebMessageReceived(sf.msgTok);
+                }
+            }
+        }
+        subframes_.clear();
         Microsoft::WRL::ComPtr<ICoreWebView2_4> wv4;
         if (SUCCEEDED(webview_.As(&wv4)) && wv4 && tokFrameCreated_.value) {
             wv4->remove_FrameCreated(tokFrameCreated_);
@@ -566,6 +637,16 @@ void WebViewHost::unregisterEvents() {
         }
         hasFrameCreated_ = false;
     }
+    if (hasPermissionEvent_) {
+        Microsoft::WRL::ComPtr<ICoreWebView2_2> wv2;
+        if (SUCCEEDED(webview_.As(&wv2)) && wv2 && tokPermissionRequested_.value) {
+            wv2->remove_PermissionRequested(tokPermissionRequested_);
+            tokPermissionRequested_ = {};
+        }
+        hasPermissionEvent_ = false;
+    }
+    cachedRendererPids_.clear();
+    mainFrameId_ = 0;
     if (hasAudioEvents_) {
         Microsoft::WRL::ComPtr<ICoreWebView2_8> wv8;
         if (SUCCEEDED(webview_.As(&wv8)) && wv8) {
@@ -750,6 +831,18 @@ void WebViewHost::initialize(HWND hwnd, IDCompositionVisual* containerVisual, co
                                             settings4->put_IsPasswordAutosaveEnabled(FALSE);
                                             settings4->put_IsGeneralAutofillEnabled(FALSE);
                                         }
+                                        ComPtr<ICoreWebView2Settings6> settings6;
+                                        if (SUCCEEDED(settings.As(&settings6)) && settings6) {
+                                            settings6->put_IsSwipeNavigationEnabled(FALSE);
+                                        }
+                                    }
+
+                                    ComPtr<ICoreWebView2_20> wv20;
+                                    if (SUCCEEDED(webview_.As(&wv20)) && wv20) {
+                                        UINT32 fid = 0;
+                                        if (SUCCEEDED(wv20->get_FrameId(&fid))) {
+                                            mainFrameId_ = fid;
+                                        }
                                     }
 
                                     webview_->add_NavigationStarting(
@@ -777,6 +870,7 @@ void WebViewHost::initialize(HWND hwnd, IDCompositionVisual* containerVisual, co
                                                 args->get_IsSuccess(&ok);
                                                 args->get_WebErrorStatus(&status);
                                                 args->get_NavigationId(&navId);
+                                                refreshRendererProcessPids();
                                                 callbacks_.onNavigationCompleted(ok != FALSE, static_cast<int>(status), navId);
                                                 return S_OK;
                                             }).Get(),
@@ -917,6 +1011,28 @@ void WebViewHost::initialize(HWND hwnd, IDCompositionVisual* containerVisual, co
                                             }).Get(),
                                         &tokWebMessage_);
 
+                                    ComPtr<ICoreWebView2_2> wv2Perm;
+                                    if (SUCCEEDED(webview_.As(&wv2Perm)) && wv2Perm) {
+                                        hasPermissionEvent_ = true;
+                                        wv2Perm->add_PermissionRequested(
+                                            Callback<ICoreWebView2PermissionRequestedEventHandler>(
+                                                [this, life](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* pargs) -> HRESULT {
+                                                    if (!*life || !pargs) return S_OK;
+                                                    COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                                                    COREWEBVIEW2_PERMISSION_STATE state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+                                                    pargs->get_PermissionKind(&kind);
+                                                    pargs->get_State(&state);
+                                                    if ((kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE ||
+                                                         kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA) &&
+                                                        state != COREWEBVIEW2_PERMISSION_STATE_DENY &&
+                                                        callbacks_.onCallCaptureChanged) {
+                                                        callbacks_.onCallCaptureChanged(true);
+                                                    }
+                                                    return S_OK;
+                                                }).Get(),
+                                            &tokPermissionRequested_);
+                                    }
+
                                     ComPtr<ICoreWebView2_4> wv4;
                                     if (SUCCEEDED(webview_.As(&wv4)) && wv4) {
                                         hasFrameCreated_ = true;
@@ -925,21 +1041,46 @@ void WebViewHost::initialize(HWND hwnd, IDCompositionVisual* containerVisual, co
                                                 [this, life](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* args) -> HRESULT {
                                                     if (!*life || !args) return S_OK;
                                                     ComPtr<ICoreWebView2Frame> frame;
-                                                    ComPtr<ICoreWebView2Frame2> frame2;
-                                                    if (SUCCEEDED(args->get_Frame(&frame)) && frame &&
-                                                        SUCCEEDED(frame.As(&frame2)) && frame2) {
-                                                        EventRegistrationToken frameMsgTok{};
-                                                        frame2->add_WebMessageReceived(
-                                                            Callback<ICoreWebView2FrameWebMessageReceivedEventHandler>(
-                                                                [this, life](ICoreWebView2Frame*, ICoreWebView2WebMessageReceivedEventArgs* margs) -> HRESULT {
-                                                                    if (!*life || !margs || !callbacks_.onWebMessageReceived) return S_OK;
-                                                                    CoTaskMemWStr msg;
-                                                                    if (SUCCEEDED(margs->get_WebMessageAsJson(&msg.ptr))) {
-                                                                        callbacks_.onWebMessageReceived(msg.str());
-                                                                    }
+                                                    if (SUCCEEDED(args->get_Frame(&frame)) && frame) {
+                                                        SubframeEntry entry;
+                                                        entry.frame = frame;
+                                                        ComPtr<ICoreWebView2Frame5> frame5;
+                                                        if (SUCCEEDED(frame.As(&frame5)) && frame5) {
+                                                            UINT32 fid = 0;
+                                                            if (SUCCEEDED(frame5->get_FrameId(&fid))) {
+                                                                entry.frameId = fid;
+                                                            }
+                                                        }
+                                                        ComPtr<ICoreWebView2Frame2> frame2;
+                                                        if (SUCCEEDED(frame.As(&frame2)) && frame2) {
+                                                            frame2->add_WebMessageReceived(
+                                                                Callback<ICoreWebView2FrameWebMessageReceivedEventHandler>(
+                                                                    [this, life](ICoreWebView2Frame*, ICoreWebView2WebMessageReceivedEventArgs* margs) -> HRESULT {
+                                                                        if (!*life || !margs || !callbacks_.onWebMessageReceived) return S_OK;
+                                                                        CoTaskMemWStr msg;
+                                                                        if (SUCCEEDED(margs->get_WebMessageAsJson(&msg.ptr))) {
+                                                                            callbacks_.onWebMessageReceived(msg.str());
+                                                                        }
+                                                                        return S_OK;
+                                                                    }).Get(),
+                                                                &entry.msgTok);
+                                                        }
+                                                        ICoreWebView2Frame* rawFrame = frame.Get();
+                                                        frame->add_Destroyed(
+                                                            Callback<ICoreWebView2FrameDestroyedEventHandler>(
+                                                                [this, life, rawFrame](ICoreWebView2Frame*, IUnknown*) -> HRESULT {
+                                                                    if (!*life) return S_OK;
+                                                                    subframes_.erase(
+                                                                        std::remove_if(subframes_.begin(), subframes_.end(),
+                                                                                       [rawFrame](const SubframeEntry& e) {
+                                                                                           return e.frame.Get() == rawFrame;
+                                                                                       }),
+                                                                        subframes_.end());
                                                                     return S_OK;
                                                                 }).Get(),
-                                                            &frameMsgTok);
+                                                            &entry.destroyTok);
+                                                        subframes_.push_back(std::move(entry));
+                                                        refreshRendererProcessPids();
                                                     }
                                                     return S_OK;
                                                 }).Get(),
@@ -1070,6 +1211,7 @@ bool WebViewHost::sendMouseMessage(UINT msg, WPARAM wParam, LPARAM lParam, HWND 
         kind = COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN;
         mouseCaptured_ = true;
         moveFocus(true);
+        if (callbacks_.onFirstInputOrInteract) callbacks_.onFirstInputOrInteract();
         break;
     case WM_LBUTTONUP:
         kind = COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP;
@@ -1082,6 +1224,7 @@ bool WebViewHost::sendMouseMessage(UINT msg, WPARAM wParam, LPARAM lParam, HWND 
         kind = COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOWN;
         mouseCaptured_ = true;
         moveFocus(true);
+        if (callbacks_.onFirstInputOrInteract) callbacks_.onFirstInputOrInteract();
         break;
     case WM_RBUTTONUP:
         kind = COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_UP;
@@ -1093,6 +1236,7 @@ bool WebViewHost::sendMouseMessage(UINT msg, WPARAM wParam, LPARAM lParam, HWND 
     case WM_MBUTTONDOWN:
         kind = COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_DOWN;
         mouseCaptured_ = true;
+        if (callbacks_.onFirstInputOrInteract) callbacks_.onFirstInputOrInteract();
         break;
     case WM_MBUTTONUP:
         kind = COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_UP;
@@ -1232,6 +1376,66 @@ void WebViewHost::executeScript(const std::wstring& js,
 #else
     (void)js;
     if (cb) cb(E_NOTIMPL, {});
+#endif
+}
+
+void WebViewHost::queryAnyFrameTrue(const std::wstring& js, std::function<void(bool anyTrue)> cb) {
+#if defined(SEARCH_HAS_WEBVIEW2) && SEARCH_HAS_WEBVIEW2
+    if (!webview_) {
+        if (cb) cb(false);
+        return;
+    }
+    struct FanState {
+        size_t remaining = 0;
+        bool matched = false;
+        std::function<void(bool)> done;
+    };
+    auto st = std::make_shared<FanState>();
+    st->done = std::move(cb);
+
+    std::vector<Microsoft::WRL::ComPtr<ICoreWebView2Frame2>> targets;
+    for (const auto& sf : subframes_) {
+        Microsoft::WRL::ComPtr<ICoreWebView2Frame2> f2;
+        if (sf.frame && SUCCEEDED(sf.frame.As(&f2)) && f2) {
+            targets.push_back(std::move(f2));
+        }
+    }
+    st->remaining = 1 + targets.size();
+
+    auto life = alive_;
+    auto onOne = [life, st](HRESULT hr, LPCWSTR res) {
+        if (!*life) return;
+        if (SUCCEEDED(hr) && res && std::wstring_view(res) == L"true") {
+            st->matched = true;
+        }
+        if (--(st->remaining) == 0 && st->done) {
+            auto fn = std::move(st->done);
+            fn(st->matched);
+        }
+    };
+
+    webview_->ExecuteScript(
+        js.c_str(),
+        Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+            [onOne](HRESULT hr, LPCWSTR resultJson) -> HRESULT {
+                onOne(hr, resultJson);
+                return S_OK;
+            })
+            .Get());
+
+    for (auto& f2 : targets) {
+        f2->ExecuteScript(
+            js.c_str(),
+            Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [onOne](HRESULT hr, LPCWSTR resultJson) -> HRESULT {
+                    onOne(hr, resultJson);
+                    return S_OK;
+                })
+                .Get());
+    }
+#else
+    (void)js;
+    if (cb) cb(false);
 #endif
 }
 
@@ -1377,32 +1581,80 @@ uint32_t WebViewHost::browserProcessId() const noexcept {
     return 0;
 }
 
-std::vector<uint32_t> WebViewHost::rendererProcessPids() const {
-    std::vector<uint32_t> pids;
+void WebViewHost::refreshRendererProcessPids() {
 #if defined(SEARCH_HAS_WEBVIEW2) && SEARCH_HAS_WEBVIEW2
-    Microsoft::WRL::ComPtr<ICoreWebView2Environment8> env8;
-    if (env_ && SUCCEEDED(env_.As(&env8)) && env8) {
-        Microsoft::WRL::ComPtr<ICoreWebView2ProcessInfoCollection> infos;
-        if (SUCCEEDED(env8->GetProcessInfos(&infos)) && infos) {
-            UINT32 count = 0;
-            if (SUCCEEDED(infos->get_Count(&count))) {
-                for (UINT32 i = 0; i < count; ++i) {
-                    Microsoft::WRL::ComPtr<ICoreWebView2ProcessInfo> info;
-                    if (SUCCEEDED(infos->GetValueAtIndex(i, &info)) && info) {
+    Microsoft::WRL::ComPtr<ICoreWebView2Environment13> env13;
+    if (!env_ || FAILED(env_.As(&env13)) || !env13) {
+        return;
+    }
+    std::vector<uint32_t> ownedFrameIds;
+    if (mainFrameId_ != 0) {
+        ownedFrameIds.push_back(mainFrameId_);
+    }
+    for (const auto& sf : subframes_) {
+        if (sf.frameId != 0) {
+            ownedFrameIds.push_back(sf.frameId);
+        }
+    }
+    if (ownedFrameIds.empty()) {
+        return;
+    }
+    auto life = alive_;
+    env13->GetProcessExtendedInfos(
+        Microsoft::WRL::Callback<ICoreWebView2GetProcessExtendedInfosCompletedHandler>(
+            [this, life, ownedFrameIds = std::move(ownedFrameIds)](
+                HRESULT hr, ICoreWebView2ProcessExtendedInfoCollection* col) -> HRESULT {
+                if (!*life || FAILED(hr) || !col) return S_OK;
+                std::vector<uint32_t> nextPids;
+                UINT32 count = 0;
+                if (SUCCEEDED(col->get_Count(&count))) {
+                    for (UINT32 i = 0; i < count; ++i) {
+                        Microsoft::WRL::ComPtr<ICoreWebView2ProcessExtendedInfo> ext;
+                        if (FAILED(col->GetValueAtIndex(i, &ext)) || !ext) continue;
+                        Microsoft::WRL::ComPtr<ICoreWebView2ProcessInfo> info;
+                        if (FAILED(ext->get_ProcessInfo(&info)) || !info) continue;
                         COREWEBVIEW2_PROCESS_KIND kind = COREWEBVIEW2_PROCESS_KIND_BROWSER;
                         INT32 pid = 0;
-                        if (SUCCEEDED(info->get_Kind(&kind)) &&
-                            kind == COREWEBVIEW2_PROCESS_KIND_RENDERER &&
-                            SUCCEEDED(info->get_ProcessId(&pid)) && pid > 0) {
-                            pids.push_back(static_cast<uint32_t>(pid));
+                        if (FAILED(info->get_Kind(&kind)) || kind != COREWEBVIEW2_PROCESS_KIND_RENDERER ||
+                            FAILED(info->get_ProcessId(&pid)) || pid <= 0) {
+                            continue;
+                        }
+                        Microsoft::WRL::ComPtr<ICoreWebView2FrameInfoCollection> frames;
+                        if (FAILED(ext->get_AssociatedFrameInfos(&frames)) || !frames) continue;
+                        Microsoft::WRL::ComPtr<ICoreWebView2FrameInfoCollectionIterator> it;
+                        if (FAILED(frames->GetIterator(&it)) || !it) continue;
+                        BOOL hasCurrent = FALSE;
+                        bool matched = false;
+                        while (SUCCEEDED(it->get_HasCurrent(&hasCurrent)) && hasCurrent) {
+                            Microsoft::WRL::ComPtr<ICoreWebView2FrameInfo> fi;
+                            if (SUCCEEDED(it->GetCurrent(&fi)) && fi) {
+                                Microsoft::WRL::ComPtr<ICoreWebView2FrameInfo2> fi2;
+                                if (SUCCEEDED(fi.As(&fi2)) && fi2) {
+                                    UINT32 fid = 0;
+                                    if (SUCCEEDED(fi2->get_FrameId(&fid)) &&
+                                        std::find(ownedFrameIds.begin(), ownedFrameIds.end(), fid) != ownedFrameIds.end()) {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            BOOL moved = FALSE;
+                            if (FAILED(it->MoveNext(&moved)) || !moved) break;
+                        }
+                        if (matched) {
+                            nextPids.push_back(static_cast<uint32_t>(pid));
                         }
                     }
                 }
-            }
-        }
-    }
+                cachedRendererPids_ = std::move(nextPids);
+                return S_OK;
+            })
+            .Get());
 #endif
-    return pids;
+}
+
+std::vector<uint32_t> WebViewHost::rendererProcessPids() const {
+    return cachedRendererPids_;
 }
 
 } // namespace search::engine

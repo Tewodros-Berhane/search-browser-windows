@@ -120,10 +120,14 @@ public:
     const std::optional<std::string>& pinTitle() const noexcept { return pinTitle_; }
     const std::optional<std::string>& groupId() const noexcept { return groupId_; }
     uint64_t openerTabId() const noexcept { return openerTabId_; }
+    uint64_t privateRootId() const noexcept { return privateRootId_; }
 
     void setOpenerTabId(uint64_t openerId) noexcept { openerTabId_ = openerId; }
+    void setPrivateRootId(uint64_t rootId) noexcept { privateRootId_ = rootId; }
     void setCustomName(std::optional<std::string> name);
-    void setPin(std::optional<std::string> pinId, std::optional<std::string> pinTitle = std::nullopt);
+    void setPin(std::optional<std::string> pinId,
+                std::optional<std::string> pinTitle = std::nullopt,
+                std::optional<std::string> pinHomeUrl = std::nullopt);
     void setGroupId(std::optional<std::string> groupId);
 
     bool isBlank() const noexcept { return url_.empty() && !internalPage_.has_value(); }
@@ -155,8 +159,12 @@ public:
     void markSleep(std::shared_ptr<KeptPicture> cover);
     /// Marks waking transition cleanly; keeps cached `cover()` until page paints.
     void beginWake() noexcept;
-    void clearCover() noexcept { cover_.reset(); }
+    void clearCover() noexcept {
+        cover_.reset();
+        ++coverVersion_;
+    }
     const std::shared_ptr<KeptPicture>& cover() const noexcept { return cover_; }
+    uint64_t coverVersion() const noexcept { return coverVersion_; }
 
     /// Navigation commits & failures
     void onNavigationStarted(std::string_view targetUrl);
@@ -172,6 +180,8 @@ public:
     bool isNoisy() const noexcept { return playingAudio_ && !muted_; }
     bool hasActiveCallCapture() const noexcept { return cameraOrMicActive_; }
     void setActiveCallCapture(bool active) noexcept { cameraOrMicActive_ = active; }
+    bool userClickedPlay() const noexcept { return userClickedPlay_; }
+    void setUserClickedPlay(bool clicked) noexcept { userClickedPlay_ = clicked; }
 
     // --- Zoom & Per-Site Persistence (`zoom.<host>`) ---
     double zoom() const noexcept { return zoom_; }
@@ -192,11 +202,13 @@ public:
 
     // --- Internal Page Trail ---
     const std::optional<InternalPageRef>& internalPage() const noexcept { return internalPage_; }
+    const std::optional<InternalPageRef>& behindInternalPage() const noexcept { return behind_; }
     void showInternalPage(const InternalPageRef& next, bool stepping = true);
     bool canGoBack() const noexcept;
     bool canGoForward() const noexcept;
     bool stepInternalBack();
     bool stepInternalForward();
+    std::optional<InternalPageRef> takeBehindInternalPage();
 
     // --- Crash Loop Recovery ---
     bool recoverFromCrash(PageEndReason reason = PageEndReason::Unknown,
@@ -225,6 +237,7 @@ private:
     bool isPrivate_ = false;
     bool isPopup_ = false;
     uint64_t openerTabId_ = 0;
+    uint64_t privateRootId_ = 0;
 
     std::string url_;
     std::string committedUrl_;
@@ -233,6 +246,7 @@ private:
     std::optional<std::string> customName_;
     std::optional<std::string> pinId_;
     std::optional<std::string> pinTitle_;
+    std::optional<std::string> pinHomeUrl_;
     std::optional<std::string> groupId_;
 
     bool hasWebView_ = false;
@@ -247,9 +261,11 @@ private:
 
     std::optional<std::string> failure_;
     std::shared_ptr<KeptPicture> cover_;
+    uint64_t coverVersion_ = 0;
 
     bool muted_ = false;
     bool playingAudio_ = false;
+    bool userClickedPlay_ = false;
     bool cameraOrMicActive_ = false;
     bool notifiesAllowed_ = false;
     bool devToolsOpen_ = false;

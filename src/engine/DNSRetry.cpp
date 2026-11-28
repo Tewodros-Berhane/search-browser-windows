@@ -36,10 +36,19 @@ std::string toUpperAscii(std::string_view sv) {
 
 LookupError DNSRetryPolicy::fromWebView2Status(int webErrorStatus) noexcept {
     // Exact values from WebView2.h COREWEBVIEW2_WEB_ERROR_STATUS:
-    // 7 = TIMEOUT, 9 = CONNECTION_ABORTED, 11 = DISCONNECTED, 12 = CANNOT_CONNECT, 13 = HOST_NAME_NOT_RESOLVED
+    // 1..4/15 = cert errors, 6 = SERVER_UNREACHABLE, 7 = TIMEOUT, 9 = CONNECTION_ABORTED,
+    // 10 = CONNECTION_RESET, 11 = DISCONNECTED, 12 = CANNOT_CONNECT, 13 = HOST_NAME_NOT_RESOLVED
     switch (webErrorStatus) {
+    case 1:
+    case 2:
+    case 3:
+    case 4:
+        return LookupError::UntrustedCert;
     case 13: return LookupError::HostNotFound;
-    case 9: return LookupError::ConnectionAborted;
+    case 9:
+    case 10: return LookupError::ConnectionAborted;
+    case 6:
+    case 12: return LookupError::CannotConnect;
     case 11: return LookupError::Disconnected;
     case 7: return LookupError::TimedOut;
     default: return LookupError::Other;
@@ -51,6 +60,10 @@ std::string_view DNSRetryPolicy::messageForError(LookupError err) noexcept {
     case LookupError::HostNotFound:
     case LookupError::DnsFailed:
         return "Couldn't find this site.";
+    case LookupError::UntrustedCert:
+        return "The connection isn't secure.";
+    case LookupError::CannotConnect:
+        return "The site refused the connection.";
     case LookupError::Disconnected:
         return "No connection.";
     case LookupError::TimedOut:
@@ -58,7 +71,7 @@ std::string_view DNSRetryPolicy::messageForError(LookupError err) noexcept {
     case LookupError::ConnectionAborted:
         return "The connection was interrupted.";
     default:
-        return "Couldn't load this page.";
+        return "The page didn't load.";
     }
 }
 
@@ -289,8 +302,11 @@ DNSRetryCoordinator::~DNSRetryCoordinator() { stopNetworkMonitor(); }
 
 void DNSRetryCoordinator::startNetworkMonitor(std::function<void()> onConnectivityRestored, DispatchFn dispatch) {
     stopNetworkMonitor();
-    callback_ = std::move(onConnectivityRestored);
-    dispatch_ = std::move(dispatch);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        callback_ = std::move(onConnectivityRestored);
+        dispatch_ = std::move(dispatch);
+    }
 #ifdef _WIN32
     initializedSeen_ = false;
     HANDLE reg = nullptr;
@@ -307,16 +323,22 @@ void DNSRetryCoordinator::startNetworkMonitor(std::function<void()> onConnectivi
         if (notifType == MibDeleteInstance || (row && row->Connected == FALSE)) {
             return;
         }
-        if (!self->callback_) {
+        std::function<void()> cb;
+        DispatchFn disp;
+        {
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            cb = self->callback_;
+            disp = self->dispatch_;
+        }
+        if (!cb) {
             return;
         }
-        if (self->dispatch_) {
-            auto cb = self->callback_;
-            self->dispatch_([cb = std::move(cb)]() {
+        if (disp) {
+            disp([cb = std::move(cb)]() {
                 if (cb) cb();
             });
         } else {
-            self->callback_();
+            cb();
         }
     };
     if (NotifyIpInterfaceChange(AF_UNSPEC, onIpChange, this, TRUE, &reg) == NO_ERROR) {
@@ -332,6 +354,7 @@ void DNSRetryCoordinator::stopNetworkMonitor() {
         handle_ = nullptr;
     }
 #endif
+    std::lock_guard<std::mutex> lock(mutex_);
     callback_ = nullptr;
     dispatch_ = nullptr;
 }

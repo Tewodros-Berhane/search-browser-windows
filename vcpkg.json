@@ -1,0 +1,10 @@
+{
+  "name": "search-browser-windows",
+  "version-string": "1.0.22",
+  "description": "Lightweight C++20 + WebView2 Windows browser matching Search for macOS",
+  "dependencies": [
+    "nlohmann-json",
+    "sqlite3",
+    "gtest"
+  ]
+}

@@ -532,16 +532,17 @@ bool Bookmarks::addCurrent(std::string_view title, std::string_view url) {
         std::scoped_lock lock(mutex_);
         if (containsUrlInTree(roots_, url)) return false;
         models::Bookmark node{newUuid(), cleanTitle, std::string(url), std::nullopt};
+        bool insertedInLast = false;
         if (lastFolder) {
             if (auto* folder = findInTreeMut(roots_, *lastFolder); folder && folder->isFolder()) {
                 if (!folder->children) folder->children = std::vector<models::Bookmark>{};
                 folder->children->push_back(std::move(node));
-                save();
-                notifyChanged();
-                return true;
+                insertedInLast = true;
             }
         }
-        roots_.push_back(std::move(node));
+        if (!insertedInLast) {
+            roots_.push_back(std::move(node));
+        }
     }
     save();
     notifyChanged();
@@ -663,6 +664,7 @@ bool Bookmarks::move(std::string_view id, std::optional<std::string_view> intoFo
 }
 
 bool Bookmarks::moveTile(std::string_view tileId, size_t toIndex) {
+    bool moved = false;
     {
         std::scoped_lock lock(mutex_);
         for (auto& r : roots_) {
@@ -676,13 +678,16 @@ bool Bookmarks::moveTile(std::string_view tileId, size_t toIndex) {
                 size_t targetIdx = (oldIdx < toIndex && toIndex > 0) ? (toIndex - 1) : toIndex;
                 targetIdx = std::min(targetIdx, kids.size());
                 kids.insert(kids.begin() + static_cast<ptrdiff_t>(targetIdx), std::move(item));
-                save();
-                notifyChanged();
-                return true;
+                moved = true;
+                break;
             }
         }
     }
-    return false;
+    if (moved) {
+        save();
+        notifyChanged();
+    }
+    return moved;
 }
 
 bool Bookmarks::remove(std::string_view id) {

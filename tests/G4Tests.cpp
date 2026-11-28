@@ -6,8 +6,15 @@
 #include "core/History.hpp"
 #include "core/HomeTheme.hpp"
 #include "core/InternalPages.hpp"
+#include "core/Preferences.hpp"
 #include "core/PrefsStore.hpp"
 #include "core/Store.hpp"
+#include "engine/FaviconStore.hpp"
+#include "engine/OmniboxController.hpp"
+#include "engine/TabManager.hpp"
+
+#include <chrono>
+#include <cstring>
 
 #include <cstdlib>
 #include <filesystem>
@@ -171,7 +178,7 @@ int testAddressCommands() {
     CHECK(exact.has_value() && exact->kind == AddressCommand::Kind::History);
     CHECK(exact->internalUrl() == "search://history");
 
-    const auto nearCmd = AddressCommands::near("settng", avail);
+    const auto nearCmd = AddressCommands::matchNear("settng", avail);
     CHECK(nearCmd.has_value() && nearCmd->kind == AddressCommand::Kind::Settings);
 
     const auto list = AddressCommands::listed("appearance", avail);
@@ -285,6 +292,156 @@ int testBookmarksHomeAndInternalPages() {
     return 0;
 }
 
+int testFaviconStore() {
+    using namespace search::engine;
+    const auto iconsDir = std::filesystem::temp_directory_path() / "search_g4_icons_test";
+    std::error_code ec;
+    std::filesystem::remove_all(iconsDir, ec);
+
+    // Keying & dark/light candidate ranking
+    CHECK(FaviconStore::siteKey("https://Example.COM:443/docs") == "example.com");
+    CHECK(FaviconStore::siteKey("http://localhost:3000/app") == "localhost:3000");
+    CHECK(FaviconStore::pageKey("https://example.com") == "/");
+
+    const std::vector<IconLinkCandidate> cands{
+        {"/light.png", "icon", "32x32", "image/png", "(prefers-color-scheme: light)"},
+        {"/dark.png", "icon", "48x48", "image/png", "(prefers-color-scheme: dark)"},
+        {"/small.png", "icon", "16x16", "image/png", ""},
+        {"/icon.svg", "icon", "any", "image/svg+xml", ""},
+    };
+    const auto darkRanked = FaviconStore::rankCandidates(cands, "https://example.com/a", true);
+    CHECK(!darkRanked.empty() && darkRanked[0] == "https://example.com/dark.png");
+    for (const auto& u : darkRanked) {
+        CHECK(u.find("/light.png") == std::string::npos);
+    }
+
+    // SVG JS-free D2D rasterization -> 64x64 PNG + BGRA
+    const std::string svgStr =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#2266cc"/></svg>)";
+    const std::vector<uint8_t> svgBytes(svgStr.begin(), svgStr.end());
+    const auto svgDec = FaviconStore::decodeToSquare64(svgBytes, "image/svg+xml", false);
+    CHECK(svgDec.has_value() && svgDec->width == 64 && svgDec->height == 64);
+    CHECK(svgDec->bgraPremul.size() == 64u * 64u * 4u);
+
+    {
+        FaviconStore store(iconsDir);
+        CHECK(store.storeIconBytes("https://example.com/docs/intro", "https://example.com/icon.svg",
+                                   svgBytes, "image/svg+xml", true, false));
+        // Nearest lookup matches root /docs and strips www
+        const auto hit = store.cachedIcon("https://www.example.com/docs/other", true, false);
+        CHECK(hit.has_value() && hit->width == 64);
+
+        // Private (shy) isolation
+        CHECK(store.storeIconBytes("https://secret.test/", "https://secret.test/a.svg",
+                                   svgBytes, "image/svg+xml", false, true));
+        CHECK(store.cachedIcon("https://secret.test/", false, true).has_value());
+        store.forgetShy();
+        CHECK(!store.cachedIcon("https://secret.test/", false, true).has_value());
+        store.flush();
+    }
+
+    // Reopen from disk pages.json + .png
+    {
+        FaviconStore reloaded(iconsDir);
+        CHECK(reloaded.pageCount() == 1);
+        const auto hitDisk = reloaded.cachedIcon("https://example.com/docs/intro", true, false);
+        CHECK(hitDisk.has_value() && hitDisk->width == 64);
+        reloaded.clearAll();
+        Disk::drain();
+    }
+    return 0;
+}
+
+int testOmniboxAndTabManagerIntegration() {
+    using namespace search::engine;
+    const auto dir = std::filesystem::temp_directory_path() / "search_g4_omni_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    PrefsStore ps(dir / "prefs.json");
+    Preferences prefs(ps, dir);
+    History hist(dir / "history.json");
+    Bookmarks bm(dir / "bookmarks.json", &ps);
+    SiteSearch sites(dir / "search-sites.json");
+    FaviconStore icons(dir / "icons");
+
+    const double now = History::currentUnixSeconds();
+    hist.record("https://docs.rs/tokio", "Tokio - Rust", now - 30.0);
+    hist.record("https://www.google.com/search?q=c%2B%2B20", "c++20 - Google", now - 10.0);
+    bm.add("Rust Book", "https://doc.rust-lang.org/book/");
+
+    TabManager tabs(prefs);
+    tabs.setDataStores(&hist, &bm, &sites, &icons);
+    const uint64_t blankId = tabs.newTab();
+    CHECK(tabs.activeTab()->isBlank());
+
+    OmniboxController omni(prefs, tabs, &hist, &bm, &sites);
+    CHECK(omni.mode() == OmniboxController::FieldMode::Blank);
+
+    // Commands at index 0 + Return executes
+    omni.setTyped("settings", false, false);
+    CHECK(!omni.offers().empty() && omni.offers()[0].isCommand());
+    const auto cmdAct = omni.submit();
+    CHECK(cmdAct.type == SubmitAction::Type::RunCommand &&
+          cmdAct.command && cmdAct.command->internalUrl() == "search://settings");
+
+    // SiteSearch Tab-chip lock & unlock
+    omni.setTyped("yt", false, false);
+    CHECK(omni.siteOffer().has_value() && omni.siteOffer()->host == "youtube.com");
+    CHECK(omni.lockSiteOffer());
+    CHECK(omni.siteChip().has_value() && omni.placeholder() == "Search YouTube");
+    omni.setTyped("win32 dcomp", false, false);
+    const auto ytAct = omni.submit();
+    CHECK(ytAct.type == SubmitAction::Type::Navigate &&
+          ytAct.url == "https://www.youtube.com/results?search_query=win32%20dcomp");
+    CHECK(omni.unlockSiteChip());
+
+    // Inline completion + walk + submit + escape hierarchy
+    omni.setTyped("doc", false, false);
+    CHECK(!omni.offers().empty());
+    CHECK(omni.walk(+1));
+    CHECK(omni.picked() == 0);
+    CHECK(omni.stepEscape() == EscapeOutcome::ClearedSelection);
+    CHECK(omni.stepEscape() == EscapeOutcome::ClearedBlankTyped);
+
+    // Internal page singleton + replacing blank tab in-place
+    const auto hPage = InternalPage::parse("search://history");
+    const uint64_t hTab = tabs.openInternalPage(*hPage);
+    CHECK(hTab == blankId && tabs.tabs().size() == 1);
+    CHECK(tabs.activeTab()->internalPage() && tabs.activeTab()->internalPage()->kind == "history");
+    const uint64_t t2 = tabs.newTab("https://example.com");
+    tabs.selectTab(t2);
+    CHECK(tabs.openInternalPage(*hPage) == hTab && tabs.activeTabId() == hTab); // Reused existing tab!
+
+    // Closed tab ghost push + reopenClosedTab
+    CHECK(tabs.closeTab(t2));
+    CHECK(tabs.closedTabGhosts().size() == 1);
+    const uint64_t reopened = tabs.reopenClosedTab();
+    CHECK(reopened != 0 && tabs.findTab(reopened)->url() == "https://example.com");
+
+    // Verify WebViewScriptRegistry G4 probes opt-in cleanly
+    WebViewScriptRegistry::Options scriptOpts;
+    scriptOpts.iconRelay = true;
+    scriptOpts.openSearchProbe = true;
+    const auto g4Scripts = WebViewScriptRegistry::buildDefaultScripts(scriptOpts);
+    bool hasIconRelay = false, hasOpenSearch = false;
+    for (const auto& s : g4Scripts) {
+        if (s.id == "icon_relay") hasIconRelay = true;
+        if (s.id == "open_search_probe") hasOpenSearch = true;
+    }
+    CHECK(hasIconRelay && hasOpenSearch);
+
+    // Clean up stores before deleting temp dir
+    hist.clearAll();
+    bm.clearAll();
+    sites.forget();
+    icons.clearAll();
+    Disk::drain();
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -294,6 +451,8 @@ int main() {
     if (testAddressCommands() != 0) return 1;
     if (testHistory() != 0) return 1;
     if (testBookmarksHomeAndInternalPages() != 0) return 1;
+    if (testFaviconStore() != 0) return 1;
+    if (testOmniboxAndTabManagerIntegration() != 0) return 1;
     std::cout << "G4Tests passed.\n";
     return 0;
 }

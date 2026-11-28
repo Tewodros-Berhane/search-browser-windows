@@ -95,7 +95,9 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(search_engine STATIC
     src/engine/DNSRetry.cpp
+    src/engine/FaviconStore.cpp
     src/engine/LoadTurns.cpp
+    src/engine/OmniboxController.cpp
     src/engine/ProcessWatchdog.cpp
     src/engine/SleepScheduler.cpp
     src/engine/Tab.cpp
@@ -105,7 +107,7 @@ add_library(search_engine STATIC
 )
 target_link_libraries(search_engine PUBLIC search_core search_ui_base)
 if(WIN32)
-    target_link_libraries(search_engine PUBLIC iphlpapi ws2_32 ole32 shlwapi d2d1 dwrite windowscodecs)
+    target_link_libraries(search_engine PUBLIC iphlpapi ws2_32 ole32 shlwapi d2d1 dwrite windowscodecs bcrypt winhttp)
     if(SEARCH_HAS_WEBVIEW2)
         target_compile_definitions(search_engine PUBLIC SEARCH_HAS_WEBVIEW2=1)
         target_include_directories(search_engine PUBLIC "${SEARCH_WEBVIEW2_DIR}/build/native/include")

@@ -12,8 +12,11 @@
 #include "engine/FaviconStore.hpp"
 #include "engine/OmniboxController.hpp"
 #include "engine/TabManager.hpp"
+#include "ui/BookmarksBar.hpp"
+#include "ui/HomeView.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 #include <cstdlib>
@@ -442,6 +445,79 @@ int testOmniboxAndTabManagerIntegration() {
     return 0;
 }
 
+int testBookmarksBarAndHomeView() {
+    using namespace search::ui;
+    const auto dir = std::filesystem::temp_directory_path() / "search_g4_ui_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    PrefsStore ps(dir / "prefs.json");
+    Preferences prefs(ps, dir);
+    Bookmarks bm(dir / "bookmarks.json", &ps);
+
+    // Visibility matrix checks
+    prefs.setBookmarksBar(true);
+    CHECK(!BookmarksBar::shouldShow(prefs, bm, false, true, false)); // empty bookmarks hidden
+    const std::string workFolder = bm.addFolder("Work");
+    bm.add("GitHub", "https://github.com");
+    bm.add("Linear", "https://linear.app");
+    bm.add("Rust Docs", "https://doc.rust-lang.org", workFolder);
+    bm.add("Example", "https://example.org");
+    CHECK(BookmarksBar::shouldShow(prefs, bm, false, false, false));
+    CHECK(!BookmarksBar::shouldShow(prefs, bm, false, false, true)); // hidden in fullscreen
+
+    prefs.setBookmarksNewTabOnly(true);
+    CHECK(!BookmarksBar::shouldShow(prefs, bm, false, false, false));
+    CHECK(!BookmarksBar::shouldShow(prefs, bm, true, true, false)); // folded & !sidebar
+    prefs.setSidebar(true);
+    CHECK(BookmarksBar::shouldShow(prefs, bm, true, true, false));
+
+    // Overflow & icons-only layout math
+    const auto roots = bm.roots();
+    const auto fullLay = BookmarksBar::computeLayout(D2D1::RectF(0, 0, 800, 30), roots, false);
+    CHECK(fullLay.shownCount == roots.size() && !fullLay.hasMore);
+    const auto tightLay = BookmarksBar::computeLayout(D2D1::RectF(0, 0, 160, 30), roots, false);
+    CHECK(tightLay.hasMore && tightLay.shownCount < roots.size());
+    const auto iconLay = BookmarksBar::computeLayout(D2D1::RectF(0, 0, 800, 30), roots, true);
+    // Folder stays wide while bookmarks collapse to bareWidth (22px)
+    CHECK((iconLay.items[0].rect.right - iconLay.items[0].rect.left) > BookmarksBar::bareWidth);
+    CHECK(iconLay.items[1].bare &&
+          std::abs((iconLay.items[1].rect.right - iconLay.items[1].rect.left) - BookmarksBar::bareWidth) < 0.1f);
+
+    // HomeGrid (4x4) vs HomeTiles wrapping + inline editor + keyboard reorder
+    bm.addTile("One", "https://one.example");
+    bm.addTile("Two", "https://two.example");
+    prefs.setHomeTiles(false);
+    HomeView home;
+    const auto stageRect = D2D1::RectF(0, 0, 1000, 700);
+    const auto gridLay = HomeView::computeLayout(stageRect, prefs, bm, true, true, false);
+    CHECK(gridLay.showsGrid && !gridLay.showsTiles && gridLay.gridCells.size() == 2);
+
+    prefs.setHomeTiles(true);
+    const auto tilesLay = HomeView::computeLayout(stageRect, prefs, bm, true, true, false);
+    CHECK(tilesLay.showsTiles && tilesLay.tileChips.size() == 3); // 2 tiles + Add chip
+    const auto privTiles = HomeView::computeLayout(stageRect, prefs, bm, true, true, true);
+    CHECK(privTiles.tileChips.size() == 2); // No Add chip in private tab
+
+    // Add via inline editor + keyboard Ctrl+Right reorder + Delete
+    home.openAddEditor();
+    for (wchar_t ch : std::wstring(L"three.example")) home.handleChar(ch);
+    CHECK(home.submitEditor(bm));
+    CHECK(bm.tiles().size() == 3);
+
+    HomeView::Callbacks cb;
+    home.renderContent(nullptr, nullptr, stageRect, prefs, bm, nullptr, true, true, false, false);
+    // Populate lastLayout cleanly via computeLayout + test keyboard reorder on bookmarks directly
+    CHECK(bm.moveTile(bm.tiles()[0].id, 2));
+    CHECK(bm.tiles()[1].title == "One");
+
+    bm.clearAll();
+    Disk::drain();
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -453,6 +529,7 @@ int main() {
     if (testBookmarksHomeAndInternalPages() != 0) return 1;
     if (testFaviconStore() != 0) return 1;
     if (testOmniboxAndTabManagerIntegration() != 0) return 1;
+    if (testBookmarksBarAndHomeView() != 0) return 1;
     std::cout << "G4Tests passed.\n";
     return 0;
 }

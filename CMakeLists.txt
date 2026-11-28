@@ -103,6 +103,8 @@ add_library(search_engine STATIC
     src/engine/Tab.cpp
     src/engine/TabManager.cpp
     src/engine/WebViewHost.cpp
+    src/ui/BookmarksBar.cpp
+    src/ui/HomeView.cpp
     src/ui/PageStage.cpp
 )
 target_link_libraries(search_engine PUBLIC search_core search_ui_base)

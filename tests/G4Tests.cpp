@@ -1,0 +1,299 @@
+#include "core/Address.hpp"
+#include "core/AddressCommands.hpp"
+#include "core/Bookmarks.hpp"
+#include "core/Engine.hpp"
+#include "core/Fuzzy.hpp"
+#include "core/History.hpp"
+#include "core/HomeTheme.hpp"
+#include "core/InternalPages.hpp"
+#include "core/PrefsStore.hpp"
+#include "core/Store.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <unordered_map>
+
+#define CHECK(expr)                                                              \
+    do {                                                                         \
+        if (!(expr)) {                                                           \
+            std::cerr << "CHECK failed at " << __FILE__ << ":" << __LINE__      \
+                      << ": " << #expr << "\n";                                  \
+            return 1;                                                            \
+        }                                                                        \
+    } while (false)
+
+using namespace search::core;
+
+namespace {
+
+int testAddress() {
+    // Public HTTPS upgrade vs local/LAN/RFC1918 HTTP default
+    CHECK(Address::url("example.com") == "https://example.com");
+    CHECK(Address::url("localhost:3000/app") == "http://localhost:3000/app");
+    CHECK(Address::url("mybox.local/status") == "http://mybox.local/status");
+    CHECK(Address::url("127.0.0.1:8080") == "http://127.0.0.1:8080");
+    CHECK(Address::url("192.168.1.5") == "http://192.168.1.5");
+    CHECK(Address::url("10.0.0.2/api") == "http://10.0.0.2/api");
+    CHECK(Address::url("172.16.4.1") == "http://172.16.4.1");
+    CHECK(Address::url("172.32.4.1") == "https://172.32.4.1");
+    CHECK(Address::url("[::1]:5173/test") == "http://[::1]:5173/test");
+    CHECK(Address::url("about:blank") == "about:blank");
+    CHECK(Address::url("search://history") == "search://history");
+
+    // Non-URL queries & rejects
+    CHECK(!Address::url("what is 1.2.3").has_value());
+    CHECK(!Address::url("hello world").has_value());
+    CHECK(!Address::url("user@example.com").has_value());
+    CHECK(!Address::url("javascript:alert(1)").has_value());
+
+    // Reachable & editable round-trip & withoutWWW / pretty
+    CHECK(Address::reachable("http://0.0.0.0:8000/home") == "http://localhost:8000/home");
+    CHECK(Address::editable("https://example.com/") == "example.com");
+    CHECK(Address::editable("http://example.com/a") == "http://example.com/a");
+    CHECK(Address::editable("http://localhost:3000/") == "localhost:3000");
+    CHECK(Address::withoutWWW("WWW.github.com/org") == "github.com/org");
+    CHECK(Address::pretty("https://www.reddit.com/r/cpp") == "reddit.com/r/cpp");
+    CHECK(Address::sameSite("https://docs.example.co.uk/a", "https://search.example.co.uk/b"));
+    CHECK(!Address::sameSite("https://a.com", "https://b.com"));
+
+    // External app scheme + regular file path
+    const auto ext = Address::otherApp("ssh://host.example", [](std::string_view, std::string_view s) {
+        return s == "ssh";
+    });
+    CHECK(ext == "ssh://host.example");
+    CHECK(!Address::otherApp("https://host.example", [](std::string_view, std::string_view) { return true; }).has_value());
+
+    const auto tmpFile = std::filesystem::temp_directory_path() / "search_g4_addr_test.txt";
+    {
+        std::ofstream out(tmpFile);
+        out << "ok";
+    }
+    const auto fUrl = Address::fileUrl(tmpFile.string());
+    CHECK(fUrl.has_value() && fUrl->starts_with("file:///"));
+    std::error_code ec;
+    std::filesystem::remove(tmpFile, ec);
+    return 0;
+}
+
+int testFuzzy() {
+    CHECK(Fuzzy::startsWord("git", "open github now"));
+    CHECK(!Fuzzy::startsWord("hub", "open github now"));
+    CHECK(Fuzzy::abbreviates("gh", "github"));
+    CHECK(!Fuzzy::abbreviates("hg", "github"));
+
+    // Edit budget rules (<4 = 0, 4..7 = 1, >=8 = 2)
+    CHECK(!Fuzzy::nearly("gti", "github"));
+    CHECK(Fuzzy::nearly("gthb", "github") == false); // 2 edits on 4-char word
+    CHECK(Fuzzy::nearly("gtih", "gith") == true);     // transposition on 4-char word
+    CHECK(Fuzzy::nearly("gihub", "github"));          // 1 deletion on 5-char word
+    CHECK(Fuzzy::nearly("develper", "developer"));    // 1 edit on 8-char word
+
+    const auto wordsExact = Fuzzy::splitWordsLower("git browser");
+    CHECK(Fuzzy::match(wordsExact, "search browser on github") == 1);
+    const auto wordsTypo = Fuzzy::splitWordsLower("gihub broser");
+    CHECK(Fuzzy::match(wordsTypo, "search browser on github") == 0);
+    return 0;
+}
+
+int testEngineSiteSearchKeywordSuggest() {
+    CHECK(EngineHelper::written("duckduckgo.com/?q={searchTerms}") == "https://duckduckgo.com/?q=%s");
+    CHECK(EngineHelper::accepts("https://kagi.com/search?q=%s"));
+    CHECK(!EngineHelper::accepts("https://%s.com/search"));
+    const auto q = EngineHelper::searchUrl("c++20 & ranges", "https://www.google.com/search?q=%s");
+    CHECK(q == "https://www.google.com/search?q=c%2B%2B20%20%26%20ranges");
+
+    // Keywords
+    const std::vector<search::models::Keyword> kws{
+        {"1", "cpp", "https://en.cppreference.com/mwiki/index.php?search=%s"},
+    };
+    const auto kwHit = KeywordMatcher::match("cpp std::expected", kws);
+    CHECK(kwHit.has_value() && kwHit->second == "std::expected");
+    CHECK(!KeywordMatcher::match("cpp   ", kws).has_value());
+    CHECK(!KeywordMatcher::problem("md", "developer.mozilla.org/search?q=%s", kws).has_value());
+    CHECK(KeywordMatcher::problem("cpp", "https://a.com/%s", kws).has_value());
+
+    // Zero-AI built-in SiteSearch check
+    for (const auto& bi : SiteSearch::builtIn()) {
+        CHECK(bi.host != "chatgpt.com" && bi.host != "claude.ai" && bi.host != "perplexity.ai");
+    }
+
+    // OpenSearch XML + FIFO search-sites.json persistence
+    const auto sitesPath = std::filesystem::temp_directory_path() / "search_g4_sites_test.json";
+    std::error_code ec;
+    std::filesystem::remove(sitesPath, ec);
+    const auto parsed = SiteSearch::parseOpenSearchXml(
+        R"(<OpenSearchDescription><ShortName>ArchWiki</ShortName><Url type="text/html" template="https://wiki.archlinux.org/index.php?search={searchTerms}&amp;title=Special%3ASearch{optional?}"/></OpenSearchDescription>)");
+    CHECK(parsed.has_value() && parsed->name == "ArchWiki");
+    CHECK(parsed->templateUrl == "https://wiki.archlinux.org/index.php?search=%s&title=Special%3ASearch");
+
+    SiteSearch sites(sitesPath);
+    CHECK(sites.adopt("wiki.archlinux.org", parsed->templateUrl));
+    CHECK(!sites.adopt("evil.example", "https://attacker.com/?q=%s")); // cross-site reject
+    const auto matched = sites.match("wiki.arch", true, kws);
+    CHECK(matched.has_value() && matched->host == "wiki.archlinux.org");
+    sites.flush();
+
+    // Habit override (>=10 visits && >=3x)
+    const auto byAlias = sites.match("y", true, kws);
+    CHECK(!byAlias.has_value()); // < 2 chars
+    const auto ytMatch = sites.match("yo", true, kws, [](const std::vector<SearchSite>& pool) {
+        std::unordered_map<std::string, int> v;
+        for (const auto& s : pool) v[s.host] = (s.host == "youtube.com") ? 20 : 1;
+        return v;
+    });
+    CHECK(ytMatch.has_value() && ytMatch->host == "youtube.com");
+
+    // Past searches
+    const auto past = SiteSearch::pastSearches(
+        "https://www.google.com/search?q=%s",
+        {"https://www.google.com/search?q=c%2B%2B+modules", "https://www.google.com/search?q=C%2B%2B+Modules",
+         "https://www.google.com/search?q=win32+dcomp"});
+    CHECK(past.size() == 2 && past[0] == "c++ modules" && past[1] == "win32 dcomp");
+    sites.forget();
+    search::core::Disk::drain();
+
+    // EngineSuggest privacy gate & JSON parse
+    CHECK(EngineSuggest::sendable("win32 direct2d tutorial"));
+    CHECK(!EngineSuggest::sendable("example.com"));
+    CHECK(!EngineSuggest::sendable("mailto:user@example.com"));
+    CHECK(!EngineSuggest::sendable("/etc/passwd"));
+    CHECK(!EngineSuggest::sendable("token abcd1234efgh5678"));
+    const auto sugg = EngineSuggest::parse(R"(["rust", ["Rust", "rust lang", "rustup", "rust cargo"]])", "rust");
+    CHECK(sugg.size() == 3 && sugg[0] == "rust lang" && sugg[2] == "rust cargo");
+    return 0;
+}
+
+int testAddressCommands() {
+    const AddressCommands::Availability avail{true, true, true};
+    const auto exact = AddressCommands::matching("History", avail);
+    CHECK(exact.has_value() && exact->kind == AddressCommand::Kind::History);
+    CHECK(exact->internalUrl() == "search://history");
+
+    const auto nearCmd = AddressCommands::near("settng", avail);
+    CHECK(nearCmd.has_value() && nearCmd->kind == AddressCommand::Kind::Settings);
+
+    const auto list = AddressCommands::listed("appearance", avail);
+    CHECK(!list.empty() && list[0].internalUrl() == "search://settings/appearance");
+
+    // Verify AI commands do not exist
+    CHECK(AddressCommands::listed("summarize", avail).empty());
+    CHECK(AddressCommands::listed("ask about", avail).empty());
+    return 0;
+}
+
+int testHistory() {
+    const auto histPath = std::filesystem::temp_directory_path() / "search_g4_hist_test.json";
+    std::error_code ec;
+    std::filesystem::remove(histPath, ec);
+    const double now = History::currentUnixSeconds();
+    {
+        History h(histPath);
+        h.record("https://www.github.com/torvalds/linux", "Linux Kernel", now - 60.0);
+        h.record("https://www.github.com/torvalds/linux", "", now);
+        // Should credit homepage github.com silently and exclude untitled homepage from everything()
+        CHECK(h.count() == 2);
+        const auto all = h.everything();
+        CHECK(all.size() == 1 && all[0].title == "Linux Kernel" && all[0].count == 2);
+
+        // Completion check on visited root vs known (handles both www and non-www candidates)
+        const auto sugs = h.suggestions("git", 5, now);
+        CHECK(!sugs.empty());
+        const auto comp = History::completion("git", sugs);
+        CHECK(comp.has_value());
+        CHECK(*comp == "hub.com");
+        CHECK(History::completion("z", sugs) == std::nullopt);
+        CHECK(History::completion("w", sugs) == "ww.github.com");
+        const auto sugs1 = h.suggestions("g", 5, now);
+        CHECK(!sugs1.empty() && History::completion("g", sugs1) == "ithub.com");
+
+        // Zero-AI known sites
+        for (const auto& [kHost, kTitle] : History::knownSites()) {
+            CHECK(kHost != "claude.ai" && kHost != "chatgpt.com");
+        }
+        h.flush(now);
+    }
+
+    // Reload from Apple-epoch disk file
+    {
+        History reloaded(histPath);
+        CHECK(reloaded.count() == 2);
+        const auto vCounts = reloaded.visitsTo({"github.com"});
+        CHECK(vCounts.at("github.com") == 4); // 2 deep + 2 homepage credits
+        reloaded.clearAll();
+        Disk::drain();
+    }
+    return 0;
+}
+
+int testBookmarksHomeAndInternalPages() {
+    const auto bmPath = std::filesystem::temp_directory_path() / "search_g4_bm_test.json";
+    const auto prefsPath = std::filesystem::temp_directory_path() / "search_g4_bm_prefs.json";
+    std::error_code ec;
+    std::filesystem::remove(bmPath, ec);
+    std::filesystem::remove(prefsPath, ec);
+
+    PrefsStore ps(prefsPath);
+    Bookmarks bm(bmPath, &ps);
+
+    // Home tiles cap 12, homeSites cap 16
+    for (int i = 0; i < 14; ++i) {
+        bm.addTile("Site " + std::to_string(i), "https://site" + std::to_string(i) + ".example");
+    }
+    CHECK(bm.tiles().size() == Bookmarks::maxHomeTiles);
+    CHECK(!bm.addTile("Bad", "ftp://files.example"));
+
+    // Netscape HTML import + Personal Toolbar flattening + withdraw
+    const std::string html = R"(
+<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<DL><p>
+  <DT><H3 PERSONAL_TOOLBAR_FOLDER="true">Bookmarks Bar</H3>
+  <DL><p>
+    <DT><A HREF="https://docs.rs/">Docs.rs &amp; Rust</A>
+  </DL><p>
+  <DT><H3>Work</H3>
+  <DL><p>
+    <DT><A HREF="https://linear.app/">Linear</A>
+  </DL><p>
+</DL><p>
+)";
+    const auto rep = bm.importNetscapeHtml(html, "Chrome");
+    CHECK(rep.importedCount == 2);
+    CHECK(bm.containsUrl("https://docs.rs/"));
+    const auto res = bm.places("docs", 3);
+    CHECK(!res.found.empty() && res.found[0].score >= 2);
+    CHECK(bm.withdrawImport("Chrome") == 2);
+    CHECK(!bm.containsUrl("https://docs.rs/"));
+    bm.clearAll();
+    Disk::drain();
+    std::filesystem::remove(prefsPath, ec);
+
+    // HomeTheme gradient & dark 0.42 scaling
+    const auto bg = HomeTheme::resolve("gradient:dusk", "", std::nullopt, true);
+    CHECK(bg.kind == HomeThemeKind::Gradient && bg.preset == GradientPreset::Dusk);
+    CHECK(bg.colorA.r < 0.5f && bg.angleDeg == 150.0);
+    CHECK(!HomeTheme::isBehind("off", std::nullopt));
+    CHECK(HomeTheme::isBehind("solid", std::nullopt));
+
+    // InternalPages routing & AI rejection
+    const auto histPage = InternalPage::parse("search://history");
+    CHECK(histPage && histPage->kind == InternalPageKind::History && histPage->title() == "History");
+    const auto setPage = InternalPage::parse("search://settings/shortcuts");
+    CHECK(setPage && setPage->url() == "search://settings/keyboard");
+    CHECK(!InternalPage::parse("search://settings/ai").has_value());
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    if (testAddress() != 0) return 1;
+    if (testFuzzy() != 0) return 1;
+    if (testEngineSiteSearchKeywordSuggest() != 0) return 1;
+    if (testAddressCommands() != 0) return 1;
+    if (testHistory() != 0) return 1;
+    if (testBookmarksHomeAndInternalPages() != 0) return 1;
+    std::cout << "G4Tests passed.\n";
+    return 0;
+}

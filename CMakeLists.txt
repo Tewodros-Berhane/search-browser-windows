@@ -36,8 +36,16 @@ endif()
 # Pure C++20 Core Library (models, design tokens, OKLab, spring physics, settings)
 # ---------------------------------------------------------------------------
 add_library(search_core STATIC
+    src/core/Address.cpp
+    src/core/AddressCommands.cpp
+    src/core/Bookmarks.cpp
+    src/core/Engine.cpp
     src/core/FileWatcher.cpp
+    src/core/Fuzzy.cpp
+    src/core/History.cpp
+    src/core/HomeTheme.cpp
     src/core/InstallState.cpp
+    src/core/InternalPages.cpp
     src/core/Motion.cpp
     src/core/Preferences.cpp
     src/core/PrefsStore.cpp
@@ -47,7 +55,7 @@ add_library(search_core STATIC
 target_include_directories(search_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(search_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(WIN32)
-    target_link_libraries(search_core PUBLIC shell32 ole32)
+    target_link_libraries(search_core PUBLIC shell32 ole32 advapi32 winhttp shlwapi)
 endif()
 if(TARGET nlohmann_json::nlohmann_json)
     target_link_libraries(search_core PUBLIC nlohmann_json::nlohmann_json)
@@ -194,4 +202,13 @@ if(SEARCH_ENABLE_TESTS)
         target_compile_options(g3_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME G3Tests COMMAND g3_tests)
+
+    add_executable(g4_tests tests/G4Tests.cpp)
+    target_link_libraries(g4_tests PRIVATE search_core search_engine)
+    if(MSVC)
+        target_compile_options(g4_tests PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
+    else()
+        target_compile_options(g4_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME G4Tests COMMAND g4_tests)
 endif()

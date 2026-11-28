@@ -1,9 +1,12 @@
 #include "engine/TabManager.hpp"
 
+#include "core/Address.hpp"
+#include "core/Fuzzy.hpp"
 #include "core/Motion.hpp"
 #include "core/PrefsStore.hpp"
 #include "engine/DNSRetry.hpp"
 
+#include <winhttp.h>
 #if defined(SEARCH_HAS_NLOHMANN_JSON) && SEARCH_HAS_NLOHMANN_JSON
 #include <nlohmann/json.hpp>
 #endif
@@ -11,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <thread>
 #include <unordered_set>
 
 namespace search::engine {
@@ -85,6 +89,16 @@ void TabManager::setHostContainer(HWND hwnd,
     if (userDataFolder_.empty()) {
         userDataFolder_ = (prefs_.folder() / L"WebView2").wstring();
     }
+}
+
+void TabManager::setDataStores(core::History* history,
+                               core::Bookmarks* bookmarks,
+                               core::SiteSearch* siteSearch,
+                               FaviconStore* favicons) {
+    history_ = history;
+    bookmarks_ = bookmarks;
+    siteSearch_ = siteSearch;
+    favicons_ = favicons;
 }
 
 std::string TabManager::normalizeQuickUrl(std::string_view input) {
@@ -272,8 +286,29 @@ bool TabManager::closeTab(uint64_t id) {
         sleepSeqTabId_ = 0;
     }
 
+    const bool closingPrivate = tabs_[idx]->isPrivate();
+    if (!closingPrivate && !tabs_[idx]->isBlank() && !tabs_[idx]->url().empty()) {
+        ClosedTabGhost ghost;
+        ghost.url = tabs_[idx]->url();
+        ghost.title = tabs_[idx]->title();
+        ghost.index = idx;
+        ghost.groupId = tabs_[idx]->groupId();
+        ghost.pinId = tabs_[idx]->pinId();
+        ghost.pinTitle = tabs_[idx]->pinTitle();
+        ghost.isMuted = tabs_[idx]->isMuted();
+        ghost.closedUnix = core::History::currentUnixSeconds();
+        closedGhosts_.push_back(std::move(ghost));
+        if (closedGhosts_.size() > 12) closedGhosts_.erase(closedGhosts_.begin());
+    }
+
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
     mruHistory_.erase(std::remove(mruHistory_.begin(), mruHistory_.end(), id), mruHistory_.end());
+
+    if (closingPrivate && favicons_) {
+        const bool anyPrivateLeft = std::any_of(tabs_.begin(), tabs_.end(),
+                                                [](const auto& t) { return t && t->isPrivate(); });
+        if (!anyPrivateLeft) favicons_->forgetShy();
+    }
 
     std::unordered_set<uint64_t> openIds;
     openIds.reserve(tabs_.size());
@@ -309,11 +344,91 @@ bool TabManager::closeTab(uint64_t id) {
     return true;
 }
 
+uint64_t TabManager::reopenClosedTab() {
+    if (closedGhosts_.empty()) return 0;
+    ClosedTabGhost ghost = std::move(closedGhosts_.back());
+    closedGhosts_.pop_back();
+
+    const uint64_t id = nextTabId_++;
+    auto tab = std::make_unique<Tab>(id, false);
+    tab->setPin(ghost.pinId, ghost.pinTitle);
+    tab->setGroupId(ghost.groupId);
+    tab->setMuted(ghost.isMuted);
+    tab->touch(nowWallSeconds());
+    if (!ghost.url.empty()) {
+        if (const auto ip = core::InternalPage::parse(ghost.url)) {
+            tab->showInternalPage(InternalPageRef{std::string(ip->kindSlug()), ip->title(), ip->url()}, false);
+        } else {
+            tab->onNavigationStarted(ghost.url);
+            tab->onTitleChanged(ghost.title);
+            tab->setLoading(false);
+        }
+    }
+
+    const size_t insertIdx = std::min(ghost.index, tabs_.size());
+    tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(insertIdx), std::move(tab));
+    selectTab(id);
+    return id;
+}
+
+uint64_t TabManager::openInternalPage(const core::InternalPage& page, bool aside) {
+    const std::string kindStr(page.kindSlug());
+    const InternalPageRef ref{kindStr, page.title(), page.url()};
+
+    // Singleton per window: reuse existing non-private tab matching kind.
+    for (const auto& t : tabs_) {
+        if (t && !t->isPrivate() && t->internalPage() && t->internalPage()->kind == kindStr) {
+            const bool hadDetail = page.detail.has_value();
+            if (t->internalPage()->url != ref.url) {
+                t->showInternalPage(ref, !hadDetail);
+                notifyTabUpdated(*t);
+            }
+            if (!aside) selectTab(t->id());
+            return t->id();
+        }
+    }
+
+    // Replace active empty non-private non-pinned tab in place.
+    Tab* active = activeTab();
+    if (!aside && active && active->isBlank() && !active->isPrivate() && !active->pinId().has_value()) {
+        detachHost(active->id());
+        active->showInternalPage(ref, false);
+        active->touch(nowWallSeconds());
+        notifyTabUpdated(*active);
+        return active->id();
+    }
+
+    // Never open internal page inside a private tab; open non-private tab instead.
+    const uint64_t id = nextTabId_++;
+    auto tab = std::make_unique<Tab>(id, false);
+    tab->touch(nowWallSeconds());
+    tab->showInternalPage(ref, false);
+    NewTabOptions opts;
+    opts.select = !aside;
+    const size_t idx = insertIndexFor(opts);
+    tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(idx), std::move(tab));
+    if (!aside) selectTab(id);
+    return id;
+}
+
 void TabManager::navigate(uint64_t id, std::string_view url) {
     Tab* tab = findTab(id);
     if (!tab) return;
-    const std::string normalized = normalizeQuickUrl(url);
+    if (const auto ip = core::InternalPage::parse(url)) {
+        if (tab->isPrivate()) {
+            openInternalPage(*ip, false);
+            return;
+        }
+        detachHost(id);
+        tab->showInternalPage(InternalPageRef{std::string(ip->kindSlug()), ip->title(), ip->url()}, true);
+        tab->touch(nowWallSeconds());
+        notifyTabUpdated(*tab);
+        return;
+    }
+
+    std::string normalized = core::Address::url(url).value_or(normalizeQuickUrl(url));
     if (normalized.empty()) return;
+    normalized = core::Address::reachable(normalized);
 
     tab->onNavigationStarted(normalized);
     tab->dnsRetry().going(normalized, "GET", false);
@@ -510,6 +625,8 @@ void TabManager::createAndAttachHost(Tab& tab) {
     WebViewScriptRegistry::Options sOpts;
     sOpts.fadeScrollbars = cfg.fadeScrollbars;
     sOpts.backspaceNav = prefs_.backspaceGoesBack();
+    sOpts.iconRelay = (favicons_ != nullptr);
+    sOpts.openSearchProbe = (siteSearch_ != nullptr && !tab.isPrivate());
     if (const auto ss = sleepCache_.sessionRestoreScript(tid)) {
         sOpts.sessionRestoreScript = *ss;
     }
@@ -529,9 +646,12 @@ void TabManager::createAndAttachHost(Tab& tab) {
 
 void TabManager::disarmSleepRestoreScripts(uint64_t tabId) {
     if (auto* host = hostFor(tabId)) {
+        const Tab* t = findTab(tabId);
         WebViewScriptRegistry::Options opts;
         opts.fadeScrollbars = prefs_.scrollbarsFade();
         opts.backspaceNav = prefs_.backspaceGoesBack();
+        opts.iconRelay = (favicons_ != nullptr);
+        opts.openSearchProbe = (siteSearch_ != nullptr && (!t || !t->isPrivate()));
         host->updateDocumentScripts(WebViewScriptRegistry::buildDefaultScripts(opts));
     }
 }
@@ -574,6 +694,9 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         if (ok) {
             if (t->committedUrl() != t->url() && !t->url().empty() && t->url() != "about:blank") {
                 t->onNavigationCommitted(t->url());
+                if (history_ && !t->isPrivate()) {
+                    history_->record(t->committedUrl(), t->title());
+                }
             } else {
                 t->setFailure(std::nullopt);
                 t->dnsRetry().stop();
@@ -612,7 +735,11 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         if (!*life) return;
         Tab* t = findTab(tabId);
         if (!t) return;
-        t->onTitleChanged(wideToUtf8(titleW));
+        const std::string title = wideToUtf8(titleW);
+        t->onTitleChanged(title);
+        if (history_ && !t->isPrivate() && !t->committedUrl().empty()) {
+            history_->retitle(t->committedUrl(), title);
+        }
         notifyTabUpdated(*t);
     };
 
@@ -624,6 +751,9 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         if (url.empty() || url == "about:blank") return;
         if (isNewDoc) {
             t->onNavigationCommitted(url);
+            if (history_ && !t->isPrivate()) {
+                history_->record(url, t->title());
+            }
             if (sleepCache_.onCommitted(tabId, url)) {
                 disarmSleepRestoreScripts(tabId);
             }
@@ -777,6 +907,95 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
                     opts.openerTabId = tabId;
                     if (const Tab* src = findTab(tabId)) opts.isPrivate = src->isPrivate();
                     newTab(linkUrl, opts);
+                }
+            } else if (type == "search.icons" && favicons_) {
+                const Tab* src = findTab(tabId);
+                const std::string pageUrl = msg.value("url", "");
+                if (!pageUrl.empty() && msg.contains("icons") && msg["icons"].is_array()) {
+                    std::vector<IconLinkCandidate> cands;
+                    for (const auto& item : msg["icons"]) {
+                        if (!item.is_object()) continue;
+                        cands.push_back(IconLinkCandidate{
+                            item.value("href", ""),
+                            item.value("rel", ""),
+                            item.value("sizes", ""),
+                            item.value("type", ""),
+                            item.value("media", ""),
+                        });
+                    }
+                    favicons_->ingestCandidates(
+                        pageUrl, std::move(cands), darkUi_, src ? src->isPrivate() : false,
+                        [this, life, tabId](std::string) {
+                            auto notify = [this, life, tabId]() {
+                                if (!*life) return;
+                                if (Tab* t = findTab(tabId)) notifyTabUpdated(*t);
+                            };
+                            if (uiDispatch_) uiDispatch_(std::move(notify));
+                            else notify();
+                        });
+                }
+            } else if (type == "search.opensearch" && siteSearch_) {
+                const Tab* src = findTab(tabId);
+                if (!src || src->isPrivate()) return;
+                const std::string pageUrl = msg.value("pageUrl", "");
+                const std::string href = msg.value("href", "");
+                const auto pPage = core::Address::parseUrl(pageUrl);
+                const auto pDesc = core::Address::parseUrl(href);
+                if (pPage && pDesc && pPage->scheme == "https" && pDesc->scheme == "https" &&
+                    core::Address::sameSite(pageUrl, href)) {
+                    const std::string pageHost = pPage->host;
+                    std::thread([this, life, pageHost, href]() {
+                        if (!*life || !siteSearch_) return;
+                        const auto parsed = core::Address::parseUrl(href);
+                        if (!parsed) return;
+                        HINTERNET hSess = WinHttpOpen(L"Search/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                        if (!hSess) return;
+                        WinHttpSetTimeouts(hSess, 10000, 10000, 10000, 10000);
+                        const INTERNET_PORT port = parsed->port.empty()
+                            ? INTERNET_DEFAULT_HTTPS_PORT
+                            : static_cast<INTERNET_PORT>(std::stoi(parsed->port));
+                        std::string pq = parsed->path.empty() ? "/" : parsed->path;
+                        if (parsed->query) pq += "?" + *parsed->query;
+                        HINTERNET hConn = WinHttpConnect(hSess, utf8ToWide(parsed->host).c_str(), port, 0);
+                        std::string xml;
+                        if (hConn) {
+                            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", utf8ToWide(pq).c_str(), nullptr,
+                                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                            if (hReq) {
+                                DWORD disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+                                WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+                                if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
+                                    WinHttpReceiveResponse(hReq, nullptr)) {
+                                    DWORD st = 0, stSz = sizeof(st);
+                                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                                            WINHTTP_HEADER_NAME_BY_INDEX, &st, &stSz, WINHTTP_NO_HEADER_INDEX) &&
+                                        st == 200) {
+                                        DWORD avail = 0;
+                                        while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+                                            if (xml.size() + avail > core::SiteSearch::maxOpenSearchBytes) {
+                                                xml.clear();
+                                                break;
+                                            }
+                                            const size_t cur = xml.size();
+                                            xml.resize(cur + avail);
+                                            DWORD rd = 0;
+                                            if (!WinHttpReadData(hReq, xml.data() + cur, avail, &rd)) break;
+                                            xml.resize(cur + rd);
+                                        }
+                                    }
+                                }
+                                WinHttpCloseHandle(hReq);
+                            }
+                            WinHttpCloseHandle(hConn);
+                        }
+                        WinHttpCloseHandle(hSess);
+                        if (*life && !xml.empty()) {
+                            if (const auto desc = core::SiteSearch::parseOpenSearchXml(xml)) {
+                                siteSearch_->adopt(pageHost, desc->templateUrl);
+                            }
+                        }
+                    }).detach();
                 }
             }
         } catch (...) {

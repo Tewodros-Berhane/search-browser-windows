@@ -62,6 +62,8 @@ public:
         bool pageDrafts = true;
         bool fadeScrollbars = false;
         bool backspaceNav = false;
+        bool iconRelay = false;
+        bool openSearchProbe = false;
         std::string sessionRestoreScript;
         std::string placeRestoreScript;
     };
@@ -74,6 +76,8 @@ public:
     static std::wstring pageDraftsScript();
     static std::wstring scrollbarsScript(bool fadeOverlay);
     static std::wstring backspaceNavScript();
+    static std::wstring iconRelayScript();
+    static std::wstring openSearchScript();
 
     static std::vector<DocumentScript> buildDefaultScripts(const Options& options);
     static ScriptDiff diffScripts(const std::vector<DocumentScript>& current,

@@ -1,7 +1,12 @@
 #pragma once
 
+#include "core/Bookmarks.hpp"
+#include "core/Engine.hpp"
+#include "core/History.hpp"
+#include "core/InternalPages.hpp"
 #include "core/Preferences.hpp"
 #include "engine/DNSRetry.hpp"
+#include "engine/FaviconStore.hpp"
 #include "engine/LoadTurns.hpp"
 #include "engine/ProcessWatchdog.hpp"
 #include "engine/SleepScheduler.hpp"
@@ -69,9 +74,28 @@ public:
     void setHostContainer(HWND hwnd,
                           IDCompositionVisual* containerVisual,
                           std::wstring userDataFolder = {});
+    void setDataStores(core::History* history,
+                       core::Bookmarks* bookmarks,
+                       core::SiteSearch* siteSearch,
+                       FaviconStore* favicons);
+    void setDarkUi(bool dark) noexcept { darkUi_ = dark; }
+
+    struct ClosedTabGhost {
+        std::string url;
+        std::string title;
+        size_t index = 0;
+        std::optional<std::string> groupId;
+        std::optional<std::string> pinId;
+        std::optional<std::string> pinTitle;
+        bool isMuted = false;
+        double closedUnix = 0.0;
+    };
 
     // --- Tab Lifecycle ---
     uint64_t newTab(std::string_view url = {}, const NewTabOptions& opts = {});
+    uint64_t reopenClosedTab();
+    const std::vector<ClosedTabGhost>& closedTabGhosts() const noexcept { return closedGhosts_; }
+    uint64_t openInternalPage(const core::InternalPage& page, bool aside = false);
     uint64_t restoreTab(std::string_view url,
                         std::string_view title = {},
                         const RestoreTabOptions& opts = {});
@@ -134,6 +158,12 @@ private:
     double nowWallSeconds() const noexcept;
 
     core::Preferences& prefs_;
+    core::History* history_ = nullptr;
+    core::Bookmarks* bookmarks_ = nullptr;
+    core::SiteSearch* siteSearch_ = nullptr;
+    FaviconStore* favicons_ = nullptr;
+    bool darkUi_ = false;
+    std::vector<ClosedTabGhost> closedGhosts_;
     std::function<void(std::function<void()>)> uiDispatch_;
     Callbacks callbacks_;
 

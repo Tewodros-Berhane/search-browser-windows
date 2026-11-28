@@ -353,6 +353,56 @@ std::wstring WebViewScriptRegistry::scrollbarsScript(bool fadeOverlay) {
 })();)JS";
 }
 
+std::wstring WebViewScriptRegistry::iconRelayScript() {
+    return LR"JS((() => {
+  if (window !== window.top || window.__searchIconRelay) return;
+  window.__searchIconRelay = true;
+  let timer = 0;
+  const collect = () => {
+    const links = Array.from(document.querySelectorAll('link[rel]')).filter(el => {
+      const r = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+      return r.includes('icon') || r.includes('apple-touch-icon') || r.includes('apple-touch-icon-precomposed');
+    }).map(el => ({
+      href: el.href || el.getAttribute('href') || '',
+      rel: el.getAttribute('rel') || '',
+      sizes: el.getAttribute('sizes') || '',
+      type: el.getAttribute('type') || '',
+      media: el.getAttribute('media') || ''
+    })).filter(x => x.href);
+    try {
+      window.chrome?.webview?.postMessage({ type: 'search.icons', url: location.href, icons: links });
+    } catch {}
+  };
+  const schedule = () => { clearTimeout(timer); timer = setTimeout(collect, 650); };
+  if (document.readyState !== 'loading') collect();
+  else addEventListener('DOMContentLoaded', collect, { once: true });
+  addEventListener('load', collect);
+  const obs = new MutationObserver(schedule);
+  if (document.head) obs.observe(document.head, { childList: true, subtree: true, attributes: true });
+  else addEventListener('DOMContentLoaded', () => {
+    if (document.head) obs.observe(document.head, { childList: true, subtree: true, attributes: true });
+  }, { once: true });
+})();)JS";
+}
+
+std::wstring WebViewScriptRegistry::openSearchScript() {
+    return LR"JS((() => {
+  if (window !== window.top || window.__searchOpenSearchProbe) return;
+  window.__searchOpenSearchProbe = true;
+  const run = () => {
+    if (location.protocol !== 'https:') return;
+    if (location.pathname !== '/' && location.pathname !== '') return;
+    const link = document.querySelector('link[rel~="search"][type="application/opensearchdescription+xml"][href]');
+    if (!link || !link.href) return;
+    try {
+      window.chrome?.webview?.postMessage({ type: 'search.opensearch', pageUrl: location.href, href: link.href });
+    } catch {}
+  };
+  if (document.readyState !== 'loading') run();
+  else addEventListener('DOMContentLoaded', run, { once: true });
+})();)JS";
+}
+
 std::vector<DocumentScript> WebViewScriptRegistry::buildDefaultScripts(const Options& options) {
     std::vector<DocumentScript> out;
     if (options.frameZoom) {
@@ -375,6 +425,12 @@ std::vector<DocumentScript> WebViewScriptRegistry::buildDefaultScripts(const Opt
     }
     if (options.backspaceNav) {
         out.push_back({"backspace_nav", backspaceNavScript()});
+    }
+    if (options.iconRelay) {
+        out.push_back({"icon_relay", iconRelayScript()});
+    }
+    if (options.openSearchProbe) {
+        out.push_back({"open_search_probe", openSearchScript()});
     }
     out.push_back({"scrollbars", scrollbarsScript(options.fadeScrollbars)});
     if (!options.sessionRestoreScript.empty()) {

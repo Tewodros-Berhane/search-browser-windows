@@ -1,12 +1,21 @@
 #pragma once
 
+#include "core/Bookmarks.hpp"
 #include "core/DesignTokens.hpp"
+#include "core/Engine.hpp"
+#include "core/History.hpp"
 #include "core/Motion.hpp"
 #include "core/Preferences.hpp"
+#include "engine/FaviconStore.hpp"
+#include "engine/OmniboxController.hpp"
 #include "engine/TabManager.hpp"
+#include "ui/BookmarksBar.hpp"
 #include "ui/CaptionButtons.hpp"
 #include "ui/FullScreenController.hpp"
 #include "ui/GlassBackdrop.hpp"
+#include "ui/HomeView.hpp"
+#include "ui/InternalPageView.hpp"
+#include "ui/OmniboxOverlay.hpp"
 #include "ui/PageStage.hpp"
 #include "ui/ScrollbarsPolicy.hpp"
 #include "ui/WindowFrame.hpp"
@@ -76,9 +85,17 @@ private:
     void enqueueUiTask(std::function<void()> fn);
     void drainUiTasks();
     void syncWindowTitleSoon();
-    void showQuickUrlPrompt();
-    void hideQuickUrlPrompt(bool submit);
-    static LRESULT CALLBACK urlEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    void executeSubmitAction(const engine::SubmitAction& action);
+    void executeAddressCommand(const core::AddressCommand& cmd);
+    void openUrlFromChrome(const std::string& url, bool background, bool foreground);
+    void syncActiveTabMode();
+    bool shouldShowAddressLine() const noexcept;
+    D2D1_RECT_F addressLineRectDip(float clientW, float stripH, bool showCardFrame,
+                                   float sideW = 0.0f, bool rightSide = false) const noexcept;
+    OmniboxOverlay::Callbacks makeOmniboxCallbacks();
+    BookmarksBar::Callbacks makeBookmarksBarCallbacks();
+    HomeView::Callbacks makeHomeViewCallbacks();
+    InternalPageView::Callbacks makeInternalPageCallbacks();
 
     bool effectiveDark() const noexcept;
     bool effectiveSidebarMode() const noexcept;
@@ -95,10 +112,11 @@ private:
     uint64_t scrollbarsObserverToken_ = 0;
     std::mutex dispatchMutex_;
     std::vector<std::function<void()>> dispatchQueue_;
-    HWND urlEdit_ = nullptr;
-    HFONT urlFont_ = nullptr;
-    WNDPROC origUrlEditProc_ = nullptr;
     D2D1_RECT_F lastCardDip_{};
+    D2D1_RECT_F lastBookmarksBarDip_{};
+    D2D1_RECT_F lastAddressLineDip_{};
+    bool hasBookmarksBarDip_ = false;
+    bool hasAddressLineDip_ = false;
     RECT lastCardBoundsPx_{};
 
     bool sysDark_ = false;
@@ -140,8 +158,17 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionVisual> webVisual_;
     Microsoft::WRL::ComPtr<IDCompositionRectangleClip> webClip_;
 
+    std::unique_ptr<core::History> history_;
+    std::unique_ptr<core::Bookmarks> bookmarks_;
+    std::unique_ptr<core::SiteSearch> siteSearch_;
+    std::unique_ptr<engine::FaviconStore> favicons_;
     std::unique_ptr<engine::TabManager> tabManager_;
+    std::unique_ptr<engine::OmniboxController> omniboxCtrl_;
     PageStage pageStage_;
+    BookmarksBar bookmarksBar_;
+    HomeView homeView_;
+    InternalPageView internalPageView_;
+    OmniboxOverlay omniboxOverlay_;
 };
 
 } // namespace search::ui

@@ -1,11 +1,17 @@
 #include "ui/MainWindow.hpp"
+#include "core/Address.hpp"
+#include "core/Fuzzy.hpp"
+#include "core/InternalPages.hpp"
 #include "core/Store.hpp"
 
+#include <commdlg.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 
 namespace search::ui {
 
@@ -89,15 +95,13 @@ MainWindow::~MainWindow() {
         KillTimer(hwnd_, kTitleTimerId);
         KillTimer(hwnd_, kEngineTickTimerId);
     }
-    if (urlEdit_) {
-        DestroyWindow(urlEdit_);
-        urlEdit_ = nullptr;
-    }
-    if (urlFont_) {
-        DeleteObject(urlFont_);
-        urlFont_ = nullptr;
-    }
+    omniboxCtrl_.reset();
     tabManager_.reset();
+    if (favicons_) favicons_->flush();
+    if (siteSearch_) siteSearch_->flush();
+    if (bookmarks_) bookmarks_->flush();
+    if (history_) history_->flush();
+    core::Disk::drain();
 }
 
 bool MainWindow::create(HINSTANCE instance,
@@ -228,10 +232,39 @@ bool MainWindow::create(HINSTANCE instance,
         [this](std::function<void()> fn) { enqueueUiTask(std::move(fn)); });
     tabManager_->setHostContainer(hwnd_, webVisual_.Get());
 
+    history_ = std::make_unique<core::History>(core::Store::file(core::History::storageFileName(models::Profile::personalID)));
+    bookmarks_ = std::make_unique<core::Bookmarks>(
+        core::Store::file(core::Bookmarks::storageFileName(models::Profile::personalID)),
+        &prefs_->store());
+    siteSearch_ = std::make_unique<core::SiteSearch>(core::Store::file(L"search-sites.json"));
+    favicons_ = std::make_unique<engine::FaviconStore>(core::Store::folder() / L"icons");
+
+    tabManager_->setDataStores(history_.get(), bookmarks_.get(), siteSearch_.get(), favicons_.get());
+    tabManager_->setDarkUi(effectiveDark());
+
+    omniboxCtrl_ = std::make_unique<engine::OmniboxController>(
+        *prefs_, *tabManager_, history_.get(), bookmarks_.get(), siteSearch_.get());
+    omniboxCtrl_->setOnAsyncUpdated([this]() {
+        enqueueUiTask([this]() { renderFrame(); });
+    });
+
+    bookmarks_->setChangedCallback([this]() {
+        enqueueUiTask([this]() { renderFrame(); });
+    });
+    history_->setRecentChangedCallback([this]() {
+        enqueueUiTask([this]() { renderFrame(); });
+    });
+
     engine::TabManager::Callbacks tmCb;
     tmCb.onActiveTabChanged = [this](engine::Tab* act) {
         pageStage_.onTabChanged(act);
-        if (pageStage_.needsTick()) {
+        syncActiveTabMode();
+        if (act && act->internalPage()) {
+            if (const auto ip = core::InternalPage::parse(act->internalPage()->url)) {
+                internalPageView_.onPageActivated(*ip);
+            }
+        }
+        if (pageStage_.needsTick() || (omniboxCtrl_ && omniboxOverlay_.needsTick(*omniboxCtrl_))) {
             ensureAnimTimer();
         }
         bool domFs = false;
@@ -299,8 +332,10 @@ bool MainWindow::create(HINSTANCE instance,
         tabManager_->newTab(initialUrl, {.select = true});
     } else {
         tabManager_->newTab("", {.select = true});
+        syncActiveTabMode();
     }
     SetTimer(hwnd_, kEngineTickTimerId, 500, nullptr);
+    if (omniboxCtrl_ && omniboxOverlay_.needsTick(*omniboxCtrl_)) ensureAnimTimer();
 
     const int showCmd = (initial.maximized && nCmdShow == SW_SHOWNORMAL) ? SW_SHOWMAXIMIZED : nCmdShow;
     ShowWindow(hwnd_, showCmd);
@@ -417,6 +452,29 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        if (msg == WM_LBUTTONUP && omniboxCtrl_ && omniboxCtrl_->isShowing()) {
+            const float scale = dpiScaleFor(hwnd_);
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (omniboxOverlay_.onLeftUp(xDip, yDip, ctrl, shift, *omniboxCtrl_, makeOmniboxCallbacks())) {
+                renderFrame();
+                return 0;
+            }
+        }
+        if (msg == WM_LBUTTONUP && homeView_.lastLayout().showsTiles && bookmarks_ && tabManager_) {
+            const float scale = dpiScaleFor(hwnd_);
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const auto* act = tabManager_->activeTab();
+            const bool isPriv = act ? act->isPrivate() : false;
+            if (homeView_.onMouseUp(hwnd_, xDip, yDip, ctrl, false, scale, *bookmarks_, isPriv, makeHomeViewCallbacks())) {
+                renderFrame();
+                return 0;
+            }
+        }
         if (tabManager_) {
             if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
                 return 0;
@@ -424,13 +482,78 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         break;
 
+    case WM_LBUTTONDBLCLK:
     case WM_LBUTTONDOWN: {
         const float scale = dpiScaleFor(hwnd_);
         const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
         const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
-        if (tabManager_ && pageStage_.handleClick(xDip, yDip, lastCardDip_, tabManager_->activeTab())) {
-            tabManager_->reload(tabManager_->activeTabId());
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+        if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
+            if (omniboxOverlay_.onLeftDown(xDip, yDip, msg == WM_LBUTTONDBLCLK, *omniboxCtrl_, makeOmniboxCallbacks())) {
+                SetFocus(hwnd_);
+                ensureAnimTimer();
+                renderFrame();
+                return 0;
+            }
+            if (omniboxCtrl_->isInlineEdit()) {
+                omniboxCtrl_->dismiss();
+                syncActiveTabMode();
+                renderFrame();
+            }
+        }
+        if (hasAddressLineDip_ &&
+            xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
+            yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom &&
+            omniboxCtrl_) {
+            omniboxCtrl_->openThisTab(true);
+            omniboxOverlay_.setFocused(true);
+            omniboxOverlay_.syncFromController(*omniboxCtrl_, true);
+            SetFocus(hwnd_);
+            ensureAnimTimer();
+            renderFrame();
             return 0;
+        }
+        if (hasBookmarksBarDip_ && bookmarks_ &&
+            yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
+            if (bookmarksBar_.handleLeftClick(hwnd_, xDip, yDip, ctrl, shift, false, scale,
+                                              *bookmarks_, bookmarksBar_.lastLayout(), makeBookmarksBarCallbacks())) {
+                renderFrame();
+                return 0;
+            }
+        }
+        if (tabManager_ && pageStage_.handleClick(xDip, yDip, lastCardDip_, tabManager_->activeTab())) {
+            tabManager_->reload(tabManager_->activeTabId(), true);
+            return 0;
+        }
+        if (tabManager_) {
+            const auto* act = tabManager_->activeTab();
+            if (act && act->isBlank() && omniboxCtrl_ && omniboxCtrl_->typed().empty()) {
+                if (homeView_.onMouseDown(xDip, yDip, false)) {
+                    renderFrame();
+                    return 0;
+                }
+                const auto& gl = homeView_.lastLayout();
+                if (gl.showsGrid) {
+                    for (const auto& cell : gl.gridCells) {
+                        if (xDip >= cell.rect.left && xDip <= cell.rect.right &&
+                            yDip >= cell.rect.top && yDip <= cell.rect.bottom && cell.bookmark.url) {
+                            openUrlFromChrome(*cell.bookmark.url, ctrl, !ctrl || shift);
+                            return 0;
+                        }
+                    }
+                }
+            }
+            if (act && act->internalPage() && history_ && bookmarks_) {
+                if (const auto ip = core::InternalPage::parse(act->internalPage()->url)) {
+                    if (internalPageView_.onLeftClick(xDip, yDip, ctrl, *ip, *history_, *bookmarks_,
+                                                      makeInternalPageCallbacks())) {
+                        renderFrame();
+                        return 0;
+                    }
+                }
+            }
         }
         if (tabManager_) {
             if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
@@ -440,14 +563,87 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
-    case WM_LBUTTONDBLCLK:
-    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDOWN: {
+        const float scale = dpiScaleFor(hwnd_);
+        const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+        const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
+            if (omniboxOverlay_.onRightClick(hwnd_, xDip, yDip, scale, *omniboxCtrl_, makeOmniboxCallbacks())) {
+                renderFrame();
+                return 0;
+            }
+        }
+        if (hasBookmarksBarDip_ && prefs_ && bookmarks_ &&
+            yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
+            if (bookmarksBar_.handleRightClick(hwnd_, xDip, yDip, scale, *prefs_, *bookmarks_,
+                                               bookmarksBar_.lastLayout(), makeBookmarksBarCallbacks())) {
+                renderFrame();
+                return 0;
+            }
+        }
+        if (tabManager_ && bookmarks_) {
+            const auto* act = tabManager_->activeTab();
+            if (act && act->isBlank() &&
+                homeView_.handleRightClick(hwnd_, xDip, yDip, scale, *bookmarks_, act->isPrivate(), makeHomeViewCallbacks())) {
+                renderFrame();
+                return 0;
+            }
+        }
+        if (tabManager_) {
+            if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
+                return 0;
+            }
+        }
+        break;
+    }
+
+    case WM_MBUTTONUP: {
+        const float scale = dpiScaleFor(hwnd_);
+        const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+        const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (hasBookmarksBarDip_ && bookmarks_ &&
+            yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
+            if (bookmarksBar_.handleLeftClick(hwnd_, xDip, yDip, ctrl, shift, true, scale,
+                                              *bookmarks_, bookmarksBar_.lastLayout(), makeBookmarksBarCallbacks())) {
+                return 0;
+            }
+        }
+        if (tabManager_ && bookmarks_) {
+            const auto* act = tabManager_->activeTab();
+            if (act && act->isBlank() &&
+                homeView_.onMouseUp(hwnd_, xDip, yDip, ctrl, true, scale, *bookmarks_, act->isPrivate(), makeHomeViewCallbacks())) {
+                return 0;
+            }
+        }
+        if (tabManager_) {
+            if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
+                return 0;
+            }
+        }
+        break;
+    }
+
+    case WM_MOUSEWHEEL: {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (tabManager_) {
+            const auto* act = tabManager_->activeTab();
+            if (act && act->internalPage()) {
+                if (internalPageView_.onMouseWheel(delta, lastCardDip_)) renderFrame();
+                return 0;
+            }
+            if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
+                return 0;
+            }
+        }
+        break;
+    }
+
     case WM_RBUTTONUP:
     case WM_RBUTTONDBLCLK:
     case WM_MBUTTONDOWN:
-    case WM_MBUTTONUP:
     case WM_MBUTTONDBLCLK:
-    case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
         if (tabManager_) {
             if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
@@ -470,13 +666,34 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
 
     case WM_SETCURSOR:
-        if (LOWORD(lParam) == HTCLIENT && tabManager_) {
-            if (auto* host = tabManager_->activeHost()) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd_, &pt);
-                if (host->applyCursorIfInBounds(pt)) {
+        if (LOWORD(lParam) == HTCLIENT) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd_, &pt);
+            const float scale = dpiScaleFor(hwnd_);
+            const float xDip = static_cast<float>(pt.x) / scale;
+            const float yDip = static_cast<float>(pt.y) / scale;
+            if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
+                if (omniboxOverlay_.wantsIBeamCursor(xDip, yDip)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                     return TRUE;
+                }
+                if (omniboxOverlay_.wantsHandCursor(xDip, yDip)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            if (hasAddressLineDip_ &&
+                xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
+                yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom) {
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return TRUE;
+            }
+            if (tabManager_) {
+                if (auto* host = tabManager_->activeHost()) {
+                    if (host->applyCursorIfInBounds(pt)) {
+                        return TRUE;
+                    }
                 }
             }
         }
@@ -522,12 +739,52 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 renderFrame();
             }
         }
+        bool needRedraw = false;
+        const float scale = dpiScaleFor(hwnd_);
+        const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+        const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
+            needRedraw |= omniboxOverlay_.onMouseMove(xDip, yDip, *omniboxCtrl_);
+        }
+        if (hasBookmarksBarDip_) {
+            needRedraw |= bookmarksBar_.onMouseMove(xDip, yDip, bookmarksBar_.lastLayout());
+        }
+        if (tabManager_ && bookmarks_) {
+            const auto* act = tabManager_->activeTab();
+            if (act && act->isBlank()) {
+                needRedraw |= homeView_.onMouseMove(xDip, yDip, *bookmarks_, makeHomeViewCallbacks());
+            } else if (act && act->internalPage()) {
+                needRedraw |= internalPageView_.onMouseMove(xDip, yDip);
+            }
+        }
+        if (needRedraw) renderFrame();
         if (tabManager_) {
             if (auto* host = tabManager_->activeHost()) {
                 host->sendMouseMessage(msg, wParam, lParam, hwnd_);
             }
         }
         return 0;
+    }
+
+    case WM_CHAR: {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (omniboxCtrl_ && omniboxCtrl_->isShowing() && omniboxOverlay_.isFocused()) {
+            if (omniboxOverlay_.handleChar(ch, *omniboxCtrl_, makeOmniboxCallbacks())) {
+                ensureAnimTimer();
+                return 0;
+            }
+        }
+        if (homeView_.handleChar(ch)) {
+            renderFrame();
+            return 0;
+        }
+        if (tabManager_) {
+            const auto* act = tabManager_->activeTab();
+            if (act && act->internalPage()) {
+                if (internalPageView_.handleChar(ch, makeInternalPageCallbacks())) return 0;
+            }
+        }
+        break;
     }
 
     case WM_MOUSELEAVE:
@@ -601,9 +858,19 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_KEYDOWN: {
+        const UINT vk = static_cast<UINT>(wParam);
         const bool isRepeat = (lParam & (static_cast<LPARAM>(1) << 30)) != 0;
-        if (handleShortcutKey(static_cast<UINT>(wParam), isRepeat)) {
+        if (handleShortcutKey(vk, isRepeat)) {
             return 0;
+        }
+        if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (omniboxOverlay_.handleKeyDown(hwnd_, vk, ctrl, shift, alt, *omniboxCtrl_, makeOmniboxCallbacks())) {
+                ensureAnimTimer();
+                return 0;
+            }
         }
         break;
     }
@@ -662,6 +929,10 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
         }
         saveFrameNow(true);
+        if (favicons_) favicons_->flush();
+        if (siteSearch_) siteSearch_->flush();
+        if (bookmarks_) bookmarks_->flush();
+        if (history_) history_->flush();
         core::Disk::drain();
         DestroyWindow(hwnd_);
         return 0;
@@ -759,6 +1030,11 @@ LRESULT MainWindow::handleHitTest(LPARAM lParam) const {
         const CaptionButton btn = CaptionButtons::hitTest(layout, xDip, yDip);
         if (btn != CaptionButton::None) {
             return CaptionButtons::toNcHitTest(btn);
+        }
+        if (hasAddressLineDip_ &&
+            xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
+            yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom) {
+            return HTCLIENT;
         }
         if (yDip < band) {
             return HTCAPTION;
@@ -918,6 +1194,7 @@ void MainWindow::renderFrame() {
     const float scale = dpiScaleFor(hwnd_);
     const D2D1_SIZE_F size = d2dContext_->GetSize();
     const bool isDark = effectiveDark();
+    if (tabManager_) tabManager_->setDarkUi(isDark);
     const bool glassPref = prefs_ ? prefs_->glass() : false;
     const double glassClear = prefs_ ? prefs_->glassClear() : 0.5;
     const double glassGrain = prefs_ ? prefs_->glassGrain() : 0.2;
@@ -936,8 +1213,14 @@ void MainWindow::renderFrame() {
                              ? effectiveStripHeight()
                              : fullScreen_.revealInset();
 
+    const engine::Tab* actTab = tabManager_ ? tabManager_->activeTab() : nullptr;
+    const bool showBar = prefs_ && bookmarks_ &&
+                         BookmarksBar::shouldShow(*prefs_, *bookmarks_, sideMode && !sidebarOpen_,
+                                                  actTab ? actTab->isBlank() : true,
+                                                  fullScreen_.isPageFullScreen());
+    const float barH = showBar ? BookmarksBar::height : 0.0f;
     const float gap = showCardFrame ? design::Metrics::cardGap : 0.0f;
-    const float topGap = topBar;
+    const float topGap = topBar + barH;
     const float radius = showCardFrame ? design::Metrics::cardRadius : 0.0f;
 
     const float rawLeft = (rightSide ? 0.0f : sideW) + gap;
@@ -946,6 +1229,9 @@ void MainWindow::renderFrame() {
     const float cardTop = design::pixelSnapF(topGap, scale);
     const float cardRight = design::pixelSnapF(std::max(cardLeft + 1.0f, rawRight), scale);
     const float cardBottom = design::pixelSnapF(std::max(cardTop + 1.0f, size.height - gap), scale);
+
+    hasBookmarksBarDip_ = showBar && !fullScreen_.isPageFullScreen();
+    lastBookmarksBarDip_ = D2D1::RectF(cardLeft, topBar, cardRight, topBar + barH);
 
     const D2D1_ROUNDED_RECT pageCard = D2D1::RoundedRect(
         D2D1::RectF(cardLeft, cardTop, cardRight, cardBottom), radius, radius);
@@ -971,11 +1257,15 @@ void MainWindow::renderFrame() {
         d2dContext_->Clear(toD2D(GlassBackdrop::opaqueGroundColor(asCards, isDark)));
     }
 
-    const engine::Tab* actTab = tabManager_ ? tabManager_->activeTab() : nullptr;
-    const bool hasLivePage = actTab && !actTab->isBlank() && !actTab->failureMessage().has_value();
+    const bool hasLivePage = actTab && actTab->isWeb() && !actTab->isBlank() && !actTab->failureMessage().has_value();
 
-    // Page card fill (punches transparent hole over webVisual_ when live page active) + crisp 1px border
+    // Page card fill (punches transparent hole over webVisual_ when live page active) + stage overlay + crisp 1px border
     if (!fullScreen_.isPageFullScreen()) {
+        Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> cardClipGeo;
+        if (showCardFrame && radius > 0.0f && d2dFactory_) {
+            d2dFactory_->CreateRoundedRectangleGeometry(pageCard, &cardClipGeo);
+        }
+
         if (hasLivePage) {
             d2dContext_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
             Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> punchBrush;
@@ -988,15 +1278,61 @@ void MainWindow::renderFrame() {
                 }
             }
             d2dContext_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-        } else {
-            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> groundBrush;
-            d2dContext_->CreateSolidColorBrush(toD2D(design::Palette::ground.resolve(isDark)), &groundBrush);
-            if (groundBrush) {
-                if (showCardFrame) {
-                    d2dContext_->FillRoundedRectangle(pageCard, groundBrush.Get());
-                } else {
-                    d2dContext_->FillRectangle(pageCard.rect, groundBrush.Get());
+            if (tabManager_) {
+                if (cardClipGeo) {
+                    d2dContext_->PushLayer(D2D1::LayerParameters(pageCard.rect, cardClipGeo.Get()), nullptr);
                 }
+                pageStage_.renderOverlay(
+                    d2dContext_.Get(),
+                    dwriteFactory_.Get(),
+                    pageCard.rect,
+                    isDark,
+                    tabManager_->activeTab());
+                if (cardClipGeo) {
+                    d2dContext_->PopLayer();
+                }
+            }
+        } else {
+            if (cardClipGeo) {
+                d2dContext_->PushLayer(D2D1::LayerParameters(pageCard.rect, cardClipGeo.Get()), nullptr);
+            } else {
+                d2dContext_->PushAxisAlignedClip(pageCard.rect, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+
+            if (actTab && actTab->internalPage() && history_ && bookmarks_ && prefs_) {
+                if (const auto ip = core::InternalPage::parse(actTab->internalPage()->url)) {
+                    internalPageView_.render(d2dContext_.Get(), dwriteFactory_.Get(), pageCard.rect, *ip,
+                                             *history_, *bookmarks_, *prefs_, favicons_.get(), isDark);
+                }
+            } else {
+                if (prefs_) {
+                    homeView_.renderBackdrop(d2dContext_.Get(), pageCard.rect, *prefs_, isDark);
+                } else {
+                    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> groundBrush;
+                    d2dContext_->CreateSolidColorBrush(toD2D(design::Palette::ground.resolve(isDark)), &groundBrush);
+                    if (groundBrush) d2dContext_->FillRectangle(pageCard.rect, groundBrush.Get());
+                }
+                if (prefs_ && bookmarks_ && (!actTab || actTab->isBlank())) {
+                    homeView_.renderContent(
+                        d2dContext_.Get(), dwriteFactory_.Get(), pageCard.rect, *prefs_, *bookmarks_,
+                        favicons_.get(), true, !omniboxCtrl_ || omniboxCtrl_->typed().empty(),
+                        actTab ? actTab->isPrivate() : false, isDark);
+                }
+            }
+
+            if (tabManager_) {
+                pageStage_.renderOverlay(
+                    d2dContext_.Get(),
+                    dwriteFactory_.Get(),
+                    pageCard.rect,
+                    isDark,
+                    tabManager_->activeTab());
+            }
+
+            if (cardClipGeo) {
+                d2dContext_->PopLayer();
+            } else {
+                d2dContext_->PopAxisAlignedClip();
             }
         }
 
@@ -1019,28 +1355,95 @@ void MainWindow::renderFrame() {
                 }
             }
         }
-    } else if (hasLivePage) {
-        d2dContext_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-        d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-        d2dContext_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     } else {
-        d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+        if (hasLivePage) {
+            d2dContext_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            d2dContext_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        } else {
+            d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+        }
+        if (tabManager_) {
+            pageStage_.renderOverlay(
+                d2dContext_.Get(),
+                dwriteFactory_.Get(),
+                pageCard.rect,
+                isDark,
+                tabManager_->activeTab());
+        }
     }
 
-    if (tabManager_) {
-        pageStage_.renderOverlay(
-            d2dContext_.Get(),
-            dwriteFactory_.Get(),
-            pageCard.rect,
-            isDark,
-            tabManager_->activeTab());
+    if (hasBookmarksBarDip_ && bookmarks_) {
+        bookmarksBar_.render(
+            d2dContext_.Get(), dwriteFactory_.Get(), lastBookmarksBarDip_, *bookmarks_,
+            favicons_.get(), prefs_ ? prefs_->bookmarksIconsOnly() : false, isDark,
+            prefs_ ? prefs_->highContrastText() : false);
     }
 
     const bool showCaption = !fullScreen_.isPageFullScreen() &&
                              (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed());
+    hasAddressLineDip_ = false;
     if (showCaption) {
         const auto cl = CaptionButtons::computeLayout(size.width, effectiveStripHeight(), showCardFrame);
         drawCaptionButtons(cl, scale);
+
+        if (shouldShowAddressLine()) {
+            lastAddressLineDip_ = addressLineRectDip(size.width, effectiveStripHeight(), showCardFrame, sideW, rightSide);
+            if ((lastAddressLineDip_.right - lastAddressLineDip_.left) >= 120.0f) {
+                hasAddressLineDip_ = true;
+                if (!omniboxCtrl_ || !omniboxCtrl_->isInlineEdit()) {
+                    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pillBr;
+                    d2dContext_->CreateSolidColorBrush(toD2D(design::Palette::hover.resolve(isDark)), &pillBr);
+                    if (pillBr) {
+                        d2dContext_->FillRoundedRectangle(D2D1::RoundedRect(lastAddressLineDip_, 9.0f, 9.0f), pillBr.Get());
+                        ensureTextResources();
+                        if (dwriteFactory_) {
+                            Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt12;
+                            dwriteFactory_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_REGULAR,
+                                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                             12.0f, L"", &fmt12);
+                            if (fmt12) {
+                                fmt12->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                                fmt12->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                                Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
+                                dwriteFactory_->CreateEllipsisTrimmingSign(fmt12.Get(), &ellipsis);
+                                DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                                fmt12->SetTrimming(&trimming, ellipsis.Get());
+                                std::string disp = "Search or enter address";
+                                bool isPlaceholder = true;
+                                if (actTab && !actTab->url().empty()) {
+                                    disp = actTab->url();
+                                    isPlaceholder = false;
+                                } else if (actTab && actTab->internalPage()) {
+                                    disp = actTab->internalPage()->url;
+                                    isPlaceholder = false;
+                                }
+                                const std::wstring wDisp = WindowTitle::utf8ToWide(disp);
+                                pillBr->SetColor(toD2D(isPlaceholder ? design::Palette::faint.resolve(isDark)
+                                                                     : design::Palette::muted.resolve(isDark)));
+                                d2dContext_->DrawText(
+                                    wDisp.c_str(), static_cast<UINT32>(wDisp.size()), fmt12.Get(),
+                                    D2D1::RectF(lastAddressLineDip_.left + 10.0f, lastAddressLineDip_.top,
+                                                lastAddressLineDip_.right - 10.0f, lastAddressLineDip_.bottom),
+                                    pillBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (omniboxCtrl_ && omniboxCtrl_->isShowing() && prefs_) {
+        const bool homeThemed = core::HomeTheme::isBehind(prefs_->homeTheme(), prefs_->homeThemeImage());
+        const D2D1_RECT_F winDip = D2D1::RectF(0.0f, 0.0f, size.width, size.height);
+        const std::optional<D2D1_RECT_F> inlineAnchor =
+            (omniboxCtrl_->isInlineEdit() && hasAddressLineDip_)
+                ? std::optional<D2D1_RECT_F>(lastAddressLineDip_)
+                : std::nullopt;
+        omniboxOverlay_.render(
+            d2dContext_.Get(), dwriteFactory_.Get(), pageCard.rect, winDip, inlineAnchor,
+            *omniboxCtrl_, *prefs_, favicons_.get(), isDark, homeThemed);
     }
 
     if (fullScreen_.reminderAlpha() > 0.001f) {
@@ -1233,6 +1636,7 @@ void MainWindow::updateThemeBackdrop() {
         return;
     }
     const bool isDark = effectiveDark();
+    if (tabManager_) tabManager_->setDarkUi(isDark);
     const bool glassPref = prefs_ ? prefs_->glass() : false;
     const design::GlassStyle style = prefs_ ? prefs_->glassStyle() : design::GlassStyle::Frosted;
     const bool glassy = GlassBackdrop::isGlassy(glassPref, fullScreen_.isAnyFullScreen());
@@ -1324,7 +1728,12 @@ void MainWindow::stepAnimations() {
     const bool sideAnim = sidebarWidth_.step(dt, policy);
     const bool fsAnim = fullScreen_.tick(dt, effectiveStripHeight(), policy);
     const bool stageAnim = pageStage_.tickAnimations(dt, policy, tabManager_ ? tabManager_->activeTab() : nullptr);
-    if (!sideAnim && !fsAnim && !stageAnim) {
+    bool omniAnim = false;
+    if (omniboxCtrl_) {
+        omniboxOverlay_.tick(dt, policy, *omniboxCtrl_);
+        omniAnim = omniboxOverlay_.needsTick(*omniboxCtrl_);
+    }
+    if (!sideAnim && !fsAnim && !stageAnim && !omniAnim) {
         KillTimer(hwnd_, kAnimTimerId);
     }
     renderFrame();
@@ -1366,109 +1775,289 @@ void MainWindow::syncWindowTitleSoon() {
     }
 }
 
-void MainWindow::showQuickUrlPrompt() {
-    if (!hwnd_) return;
-    const float scale = dpiScaleFor(hwnd_);
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    const int clientW = rc.right - rc.left;
-    const int reserveRight = static_cast<int>(std::lround((CaptionButtons::buttonWidthDip * 3.0f + 16.0f) * scale));
-    const int availW = std::max(200, clientW - reserveRight - 16);
-    const int boxW = std::min(static_cast<int>(std::lround(design::Metrics::fieldWidth * scale)), availW);
-    const int boxH = static_cast<int>(std::lround(design::Metrics::toolbarFieldHeight * scale));
-    const int x = std::max(8, std::min((clientW - boxW) / 2, clientW - reserveRight - boxW));
-    const int y = static_cast<int>(std::lround(std::max(4.0f, (effectiveStripHeight() - design::Metrics::toolbarFieldHeight) * 0.5f) * scale));
-
-    if (!urlEdit_) {
-        urlEdit_ = CreateWindowExW(
-            WS_EX_TOPMOST,
-            L"EDIT",
-            L"",
-            WS_CHILD | WS_BORDER | ES_AUTOHSCROLL | ES_LEFT,
-            x, y, boxW, boxH,
-            hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (!urlEdit_) return;
-        urlFont_ = CreateFontW(
-            -static_cast<int>(std::lround(14.0f * scale)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        if (urlFont_) {
-            SendMessageW(urlEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(urlFont_), TRUE);
-        }
-        SetWindowLongPtrW(urlEdit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-        origUrlEditProc_ = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(urlEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MainWindow::urlEditProc)));
-    } else {
-        MoveWindow(urlEdit_, x, y, boxW, boxH, TRUE);
+void MainWindow::syncActiveTabMode() {
+    if (!omniboxCtrl_ || !tabManager_) return;
+    const engine::Tab* act = tabManager_->activeTab();
+    if (act && act->isBlank()) {
+        omniboxCtrl_->openBlank();
+        omniboxOverlay_.setFocused(true);
+        omniboxOverlay_.syncFromController(*omniboxCtrl_, false);
+        if (hwnd_) SetFocus(hwnd_);
+    } else if (omniboxCtrl_->mode() == engine::OmniboxController::FieldMode::Blank) {
+        omniboxCtrl_->dismiss();
+        omniboxOverlay_.setFocused(false);
     }
-
-    std::wstring currentUrlW;
-    if (const engine::Tab* act = tabManager_ ? tabManager_->activeTab() : nullptr; act && !act->url().empty()) {
-        currentUrlW = WindowTitle::utf8ToWide(act->url());
-    }
-    SetWindowTextW(urlEdit_, currentUrlW.c_str());
-    ShowWindow(urlEdit_, SW_SHOW);
-    SetFocus(urlEdit_);
-    SendMessageW(urlEdit_, EM_SETSEL, 0, -1);
+    homeView_.clearFocus();
+    if (omniboxOverlay_.needsTick(*omniboxCtrl_)) ensureAnimTimer();
 }
 
-void MainWindow::hideQuickUrlPrompt(bool submit) {
-    if (!urlEdit_ || !IsWindowVisible(urlEdit_)) {
+bool MainWindow::shouldShowAddressLine() const noexcept {
+    // Show top AddressLine until explicitly disabled ("address.shown" = false) or until G5 TabBar renders active URLs.
+    return !prefs_ || prefs_->addressLine() || !prefs_->store().contains("address.shown");
+}
+
+D2D1_RECT_F MainWindow::addressLineRectDip(float clientW, float stripH, bool showCardFrame,
+                                           float sideW, bool rightSide) const noexcept {
+    const auto cl = CaptionButtons::computeLayout(clientW, stripH, showCardFrame);
+    const float leftBound = (!rightSide && sideW > 0.0f) ? (sideW + 12.0f) : 12.0f;
+    const float rightBound = std::min(
+        cl.minimize.left - 12.0f,
+        (rightSide && sideW > 0.0f) ? (clientW - sideW - 12.0f) : (cl.minimize.left - 12.0f));
+    const float maxW = std::max(0.0f, rightBound - leftBound);
+    // Match `Toolbar.swift` generous room across top strip rather than narrow tab-strip chip.
+    const float wPref = (prefs_ && prefs_->addressWidth() == design::AddressWidth::Medium) ? 740.0f : 600.0f;
+    const float w = std::min(wPref, maxW);
+    const float h = std::min(26.0f, std::max(18.0f, stripH - 8.0f));
+    const float cardCenter = (!rightSide ? sideW : 0.0f) + (clientW - sideW) * 0.5f;
+    const float left = std::clamp(cardCenter - w * 0.5f, leftBound, std::max(leftBound, rightBound - w));
+    const float top = (stripH - h) * 0.5f;
+    return D2D1::RectF(left, top, left + w, top + h);
+}
+
+void MainWindow::openUrlFromChrome(const std::string& url, bool background, bool foreground) {
+    if (!tabManager_ || url.empty()) return;
+    if (const auto ip = core::InternalPage::parse(url)) {
+        tabManager_->openInternalPage(*ip, background);
         return;
     }
-    std::wstring textW;
-    if (submit) {
-        const int len = GetWindowTextLengthW(urlEdit_);
-        if (len > 0) {
-            textW.resize(static_cast<size_t>(len + 1));
-            GetWindowTextW(urlEdit_, textW.data(), len + 1);
-            textW.resize(static_cast<size_t>(len));
-        }
-    }
-    ShowWindow(urlEdit_, SW_HIDE);
-    if (tabManager_) {
-        if (submit && !textW.empty()) {
-            const int needed = WideCharToMultiByte(CP_UTF8, 0, textW.data(), static_cast<int>(textW.size()),
-                                                   nullptr, 0, nullptr, nullptr);
-            if (needed > 0) {
-                std::string utf8(static_cast<size_t>(needed), '\0');
-                WideCharToMultiByte(CP_UTF8, 0, textW.data(), static_cast<int>(textW.size()),
-                                    utf8.data(), needed, nullptr, nullptr);
-                tabManager_->navigate(tabManager_->activeTabId(), utf8);
-            }
-        }
-        if (auto* host = tabManager_->activeHost()) {
-            host->moveFocus(true);
-        }
+    const engine::Tab* act = tabManager_->activeTab();
+    const bool actIsBlank = act && act->isBlank() && !act->pinId().has_value();
+    if (!background && act && (actIsBlank || (act->internalPage() && act->internalPage()->kind == "bookmarks"))) {
+        tabManager_->navigate(act->id(), url);
+    } else if (background) {
+        engine::NewTabOptions opts;
+        opts.select = foreground;
+        opts.openerTabId = act ? act->id() : 0;
+        if (act) opts.isPrivate = act->isPrivate();
+        tabManager_->newTab(url, opts);
+    } else {
+        tabManager_->navigate(tabManager_->activeTabId(), url);
     }
 }
 
-LRESULT CALLBACK MainWindow::urlEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (self) {
-        if (msg == WM_KEYDOWN) {
-            if (wParam == VK_RETURN) {
-                self->hideQuickUrlPrompt(true);
-                return 0;
-            }
-            if (wParam == VK_ESCAPE) {
-                self->hideQuickUrlPrompt(false);
-                return 0;
-            }
-        } else if (msg == WM_KILLFOCUS) {
-            self->hideQuickUrlPrompt(false);
+void MainWindow::executeAddressCommand(const core::AddressCommand& cmd) {
+    if (!tabManager_) return;
+    if (const std::string ipUrl = cmd.internalUrl(); !ipUrl.empty()) {
+        if (const auto ip = core::InternalPage::parse(ipUrl)) {
+            tabManager_->openInternalPage(*ip, false);
         }
-        if (self->origUrlEditProc_) {
-            return CallWindowProcW(self->origUrlEditProc_, hwnd, msg, wParam, lParam);
+        return;
+    }
+    if (cmd.id == "file.newTab") {
+        tabManager_->newTab("", {.select = true});
+    } else if (cmd.id == "file.newPrivateTab") {
+        tabManager_->newTab("", {.select = true, .isPrivate = true});
+    } else if (cmd.id == "file.closeTab") {
+        tabManager_->closeTab(tabManager_->activeTabId());
+    } else if (cmd.id == "file.reopen") {
+        tabManager_->reopenClosedTab();
+    } else if (cmd.id == "view.sidebar") {
+        if (prefs_) {
+            prefs_->setSidebar(!prefs_->sidebar());
+            if (prefs_->sidebar()) sidebarOpen_ = true;
+            syncFromPreferences(false);
+            updateThemeBackdrop();
+        }
+    } else if (cmd.id == "view.bookmarksBar" && prefs_) {
+        prefs_->setBookmarksBar(!prefs_->bookmarksBar());
+    } else if (cmd.id == "view.addressBar" && prefs_) {
+        prefs_->setAddressLine(!shouldShowAddressLine());
+    } else if (cmd.id == "view.zoomIn") {
+        tabManager_->zoomIn(tabManager_->activeTabId());
+    } else if (cmd.id == "view.zoomOut") {
+        tabManager_->zoomOut(tabManager_->activeTabId());
+    } else if (cmd.id == "view.zoomReset") {
+        tabManager_->resetZoom(tabManager_->activeTabId());
+    } else if (cmd.id == "tabs.mute") {
+        tabManager_->toggleMute(tabManager_->activeTabId());
+    } else if (cmd.id == "bookmarks.add" && bookmarks_) {
+        if (const auto* act = tabManager_->activeTab(); act && !act->isBlank() && core::History::isWeb(act->url())) {
+            bookmarks_->addCurrent(act->label(), act->url());
+        }
+    } else if (cmd.id == "history.clearData") {
+        internalPageView_.setClearingModalOpen(true);
+        if (const auto ip = core::InternalPage::parse("search://history")) {
+            tabManager_->openInternalPage(*ip, false);
         }
     }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    renderFrame();
+}
+
+void MainWindow::executeSubmitAction(const engine::SubmitAction& action) {
+    if (!tabManager_ || !omniboxCtrl_) return;
+    switch (action.type) {
+    case engine::SubmitAction::Type::Refused:
+        ensureAnimTimer();
+        renderFrame();
+        return;
+    case engine::SubmitAction::Type::SwitchTab:
+        omniboxCtrl_->dismiss();
+        omniboxOverlay_.setFocused(false);
+        tabManager_->selectTab(action.tabId);
+        return;
+    case engine::SubmitAction::Type::RunCommand:
+        omniboxCtrl_->dismiss();
+        omniboxOverlay_.setFocused(false);
+        if (action.command) executeAddressCommand(*action.command);
+        return;
+    case engine::SubmitAction::Type::ShowInternalPage:
+        omniboxCtrl_->dismiss();
+        omniboxOverlay_.setFocused(false);
+        if (action.internalPage) tabManager_->openInternalPage(*action.internalPage, action.aside);
+        return;
+    case engine::SubmitAction::Type::ExternalApp: {
+        omniboxCtrl_->dismiss();
+        omniboxOverlay_.setFocused(false);
+        const std::wstring wUrl = WindowTitle::utf8ToWide(action.url);
+        ShellExecuteW(hwnd_, L"open", wUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    case engine::SubmitAction::Type::Navigate:
+        omniboxCtrl_->dismiss();
+        omniboxOverlay_.setFocused(false);
+        if (action.aside) {
+            engine::NewTabOptions opts;
+            opts.select = action.front;
+            if (const auto* act = tabManager_->activeTab()) {
+                opts.openerTabId = act->id();
+                opts.isPrivate = act->isPrivate();
+            }
+            tabManager_->newTab(action.url, opts);
+        } else {
+            tabManager_->navigate(tabManager_->activeTabId(), action.url);
+        }
+        return;
+    }
+}
+
+OmniboxOverlay::Callbacks MainWindow::makeOmniboxCallbacks() {
+    OmniboxOverlay::Callbacks cb;
+    cb.onSubmitAction = [this](const engine::SubmitAction& act) { executeSubmitAction(act); };
+    cb.onDismissed = [this]() {
+        if (omniboxCtrl_) omniboxCtrl_->dismiss();
+        syncActiveTabMode();
+        if (!omniboxCtrl_ || !omniboxCtrl_->isShowing()) {
+            omniboxOverlay_.setFocused(false);
+            if (tabManager_) {
+                if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
+            }
+        }
+        renderFrame();
+    };
+    cb.onFocusHomeTiles = [this]() {
+        if (homeView_.focusFirstTile()) {
+            SetFocus(hwnd_);
+            renderFrame();
+        }
+    };
+    cb.onInvalidate = [this]() {
+        if (omniboxCtrl_ && omniboxOverlay_.needsTick(*omniboxCtrl_)) ensureAnimTimer();
+        renderFrame();
+    };
+    return cb;
+}
+
+BookmarksBar::Callbacks MainWindow::makeBookmarksBarCallbacks() {
+    BookmarksBar::Callbacks cb;
+    cb.onOpenUrl = [this](const std::string& url, bool background, bool foreground) {
+        openUrlFromChrome(url, background, foreground);
+    };
+    cb.onOpenAll = [this](const std::vector<std::string>& urls, bool) {
+        for (const auto& u : urls) {
+            openUrlFromChrome(u, true, false);
+        }
+    };
+    cb.onOpenSpecial = [this](const std::string& url, bool isPrivate, bool) {
+        if (tabManager_) {
+            tabManager_->newTab(url, {.select = true, .isPrivate = isPrivate});
+        }
+    };
+    cb.onShowBookmarksPage = [this]() {
+        if (tabManager_) {
+            if (const auto ip = core::InternalPage::parse("search://bookmarks")) {
+                tabManager_->openInternalPage(*ip, false);
+            }
+        }
+    };
+    return cb;
+}
+
+HomeView::Callbacks MainWindow::makeHomeViewCallbacks() {
+    HomeView::Callbacks cb;
+    cb.onOpenUrl = [this](const std::string& url, bool background) {
+        openUrlFromChrome(url, background, !background);
+    };
+    cb.onReturnFocusToOmnibox = [this]() {
+        omniboxOverlay_.setFocused(true);
+        SetFocus(hwnd_);
+        ensureAnimTimer();
+        renderFrame();
+    };
+    cb.onInvalidate = [this]() { renderFrame(); };
+    return cb;
+}
+
+InternalPageView::Callbacks MainWindow::makeInternalPageCallbacks() {
+    InternalPageView::Callbacks cb;
+    cb.onOpenUrl = [this](const std::string& url, bool background) {
+        openUrlFromChrome(url, background, !background);
+    };
+    cb.onHistoryCleared = [this]() {
+        if (siteSearch_) siteSearch_->forget();
+    };
+    cb.onClearCache = [this]() {
+        if (favicons_) favicons_->clearAll();
+    };
+    cb.onClearCookies = []() {
+        // Handled per-profile via WebView2 cookie manager in G5 Privacy
+    };
+    cb.onRequestImportBookmarks = [this]() {
+        if (!bookmarks_ || !hwnd_) return;
+        wchar_t fileBuf[MAX_PATH]{};
+        OPENFILENAMEW ofn{sizeof(OPENFILENAMEW)};
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"Bookmarks HTML (*.html;*.htm)\0*.html;*.htm\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFile = fileBuf;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if (GetOpenFileNameW(&ofn)) {
+            std::ifstream in(fileBuf, std::ios::binary);
+            if (in) {
+                std::string html((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                bookmarks_->importNetscapeHtml(html, "Imported");
+                renderFrame();
+            }
+        }
+    };
+    cb.onInvalidate = [this]() { renderFrame(); };
+    return cb;
 }
 
 bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+    if (bookmarks_ && tabManager_ && !ctrl && !shift && !alt && homeView_.editor().open) {
+        const auto* act = tabManager_->activeTab();
+        if (homeView_.handleKeyDown(vk, ctrl, alt, *bookmarks_, act ? act->isPrivate() : false, makeHomeViewCallbacks())) {
+            renderFrame();
+            return true;
+        }
+    }
+    if (bookmarks_ && tabManager_ && homeView_.focusedChipIndex().has_value()) {
+        const auto* act = tabManager_->activeTab();
+        if (homeView_.handleKeyDown(vk, ctrl, alt, *bookmarks_, act ? act->isPrivate() : false, makeHomeViewCallbacks())) {
+            renderFrame();
+            return true;
+        }
+    }
+    if (tabManager_) {
+        const auto* act = tabManager_->activeTab();
+        if (act && act->internalPage() && !ctrl && !alt) {
+            if (internalPageView_.handleKeyDown(vk, makeInternalPageCallbacks())) return true;
+        }
+    }
 
     if (ctrl && shift && vk == 'S') {
         if (prefs_) {
@@ -1489,21 +2078,146 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         return true;
     }
     if (ctrl && !shift && vk == 'T') {
+        if (omniboxCtrl_ && tabManager_) {
+            const auto* act = tabManager_->activeTab();
+            if (prefs_ && prefs_->floatingNewTab() && act && !act->isBlank()) {
+                omniboxCtrl_->toggleNewTab();
+                omniboxOverlay_.setFocused(omniboxCtrl_->isShowing());
+                if (omniboxCtrl_->isShowing()) {
+                    omniboxOverlay_.syncFromController(*omniboxCtrl_, false);
+                    SetFocus(hwnd_);
+                    ensureAnimTimer();
+                }
+                renderFrame();
+            } else {
+                tabManager_->newTab("", {.select = true});
+                syncActiveTabMode();
+                renderFrame();
+            }
+        }
+        return true;
+    }
+    if (ctrl && shift && vk == 'T') {
+        if (tabManager_) tabManager_->reopenClosedTab();
+        return true;
+    }
+    if (ctrl && !shift && vk == 'K') {
+        if (omniboxCtrl_) {
+            omniboxCtrl_->toggleSwitcher();
+            omniboxOverlay_.setFocused(omniboxCtrl_->isShowing());
+            if (omniboxCtrl_->isShowing()) {
+                omniboxOverlay_.syncFromController(*omniboxCtrl_, false);
+                SetFocus(hwnd_);
+                ensureAnimTimer();
+            }
+            renderFrame();
+        }
+        return true;
+    }
+    if (ctrl && !shift && (vk == 'H' || vk == 'Y')) {
         if (tabManager_) {
-            tabManager_->newTab("", {.select = true});
-            showQuickUrlPrompt();
+            if (const auto ip = core::InternalPage::parse("search://history")) {
+                tabManager_->openInternalPage(*ip, false);
+            }
+        }
+        return true;
+    }
+    if (ctrl && shift && vk == VK_DELETE) {
+        if (tabManager_) {
+            internalPageView_.setClearingModalOpen(true);
+            if (const auto ip = core::InternalPage::parse("search://history")) {
+                tabManager_->openInternalPage(*ip, false);
+            }
+        }
+        return true;
+    }
+    if (ctrl && shift && vk == 'B') {
+        if (bookmarks_ && tabManager_) {
+            if (const auto* act = tabManager_->activeTab(); act && core::History::isWeb(act->url())) {
+                bookmarks_->addCurrent(act->label(), act->url());
+            } else if (const auto ip = core::InternalPage::parse("search://bookmarks")) {
+                tabManager_->openInternalPage(*ip, false);
+            }
+            renderFrame();
+        }
+        return true;
+    }
+    if (ctrl && shift && vk == 'C') {
+        if (tabManager_) {
+            if (const auto* act = tabManager_->activeTab(); act && !act->url().empty() && OpenClipboard(hwnd_)) {
+                EmptyClipboard();
+                const std::wstring w = WindowTitle::utf8ToWide(act->url());
+                const SIZE_T bytes = (w.size() + 1) * sizeof(wchar_t);
+                if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                    if (void* ptr = GlobalLock(mem)) {
+                        std::memcpy(ptr, w.c_str(), bytes);
+                        GlobalUnlock(mem);
+                        SetClipboardData(CF_UNICODETEXT, mem);
+                    } else {
+                        GlobalFree(mem);
+                    }
+                }
+                CloseClipboard();
+            }
+        }
+        return true;
+    }
+    if (ctrl && shift && vk == 'V') {
+        if (tabManager_ && OpenClipboard(hwnd_)) {
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            if (h) {
+                if (const auto* ptr = static_cast<const wchar_t*>(GlobalLock(h))) {
+                    const int needed = WideCharToMultiByte(CP_UTF8, 0, ptr, -1, nullptr, 0, nullptr, nullptr);
+                    std::string utf8;
+                    if (needed > 1) {
+                        utf8.resize(static_cast<size_t>(needed - 1));
+                        WideCharToMultiByte(CP_UTF8, 0, ptr, -1, utf8.data(), needed - 1, nullptr, nullptr);
+                    }
+                    GlobalUnlock(h);
+                    if (const auto url = core::Address::url(core::Fuzzy::trimWhitespace(utf8))) {
+                        CloseClipboard();
+                        tabManager_->navigate(tabManager_->activeTabId(), *url);
+                        return true;
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+        return false;
+    }
+    if (ctrl && !shift && vk == VK_OEM_COMMA) {
+        if (tabManager_) {
+            if (const auto ip = core::InternalPage::parse("search://settings")) {
+                tabManager_->openInternalPage(*ip, false);
+            }
         }
         return true;
     }
     if (ctrl && shift && vk == 'N') {
         if (tabManager_) {
             tabManager_->newTab("", {.select = true, .isPrivate = true});
-            showQuickUrlPrompt();
+            syncActiveTabMode();
+            renderFrame();
         }
         return true;
     }
     if ((ctrl && !shift && vk == 'L') || (alt && !ctrl && vk == 'D')) {
-        showQuickUrlPrompt();
+        if (omniboxCtrl_) {
+            if (omniboxCtrl_->mode() == engine::OmniboxController::FieldMode::ThisTab && omniboxCtrl_->isOverlay()) {
+                omniboxCtrl_->dismiss();
+                omniboxOverlay_.setFocused(false);
+                if (tabManager_) {
+                    if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
+                }
+            } else {
+                omniboxCtrl_->openThisTab(false);
+                omniboxOverlay_.setFocused(true);
+                omniboxOverlay_.syncFromController(*omniboxCtrl_, true);
+                SetFocus(hwnd_);
+                ensureAnimTimer();
+            }
+            renderFrame();
+        }
         return true;
     }
     if (ctrl && !shift && vk == 'W') {
@@ -1558,8 +2272,19 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         return true;
     }
     if (vk == VK_ESCAPE) {
-        if (urlEdit_ && IsWindowVisible(urlEdit_)) {
-            hideQuickUrlPrompt(false);
+        if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
+            const auto esc = omniboxCtrl_->stepEscape();
+            if (esc == engine::EscapeOutcome::ClearedSelection ||
+                esc == engine::EscapeOutcome::ClearedBlankTyped ||
+                esc == engine::EscapeOutcome::UnlockedSiteChip) {
+                omniboxOverlay_.syncFromController(*omniboxCtrl_, false);
+            } else {
+                omniboxOverlay_.setFocused(false);
+                if (tabManager_) {
+                    if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
+                }
+            }
+            renderFrame();
             return true;
         }
         const bool escapeTwice = prefs_ ? prefs_->escapeTwice() : false;

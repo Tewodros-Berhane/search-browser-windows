@@ -105,6 +105,8 @@ add_library(search_engine STATIC
     src/engine/WebViewHost.cpp
     src/ui/BookmarksBar.cpp
     src/ui/HomeView.cpp
+    src/ui/InternalPageView.cpp
+    src/ui/OmniboxOverlay.cpp
     src/ui/PageStage.cpp
 )
 target_link_libraries(search_engine PUBLIC search_core search_ui_base)
@@ -150,6 +152,7 @@ if(WIN32)
         shlwapi
         shell32
         crypt32
+        comdlg32
         ole32
         user32
         gdi32

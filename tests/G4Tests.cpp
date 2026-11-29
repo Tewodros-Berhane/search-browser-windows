@@ -14,6 +14,8 @@
 #include "engine/TabManager.hpp"
 #include "ui/BookmarksBar.hpp"
 #include "ui/HomeView.hpp"
+#include "ui/InternalPageView.hpp"
+#include "ui/OmniboxOverlay.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -518,6 +520,93 @@ int testBookmarksBarAndHomeView() {
     return 0;
 }
 
+int testOmniboxOverlayAndInternalPageView() {
+    using namespace search::ui;
+    using namespace search::engine;
+    const auto dir = std::filesystem::temp_directory_path() / "search_g4_overlay_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    PrefsStore ps(dir / "prefs.json");
+    Preferences prefs(ps, dir);
+    History hist(dir / "history.json");
+    Bookmarks bm(dir / "bookmarks.json", &ps);
+    SiteSearch sites(dir / "search-sites.json");
+    TabManager tabs(prefs);
+    tabs.newTab();
+
+    OmniboxController ctrl(prefs, tabs, &hist, &bm, &sites);
+    const D2D1_RECT_F stageR = D2D1::RectF(20.0f, 36.0f, 1020.0f, 736.0f);
+    const D2D1_RECT_F winR = D2D1::RectF(0.0f, 0.0f, 1020.0f, 740.0f);
+
+    // Blank pill layout + Breath pulse when un-themed
+    const auto blankLay = OmniboxOverlay::computeLayout(stageR, winR, std::nullopt, ctrl, prefs, false);
+    CHECK(blankLay.visible && !blankLay.overlay && blankLay.showBreath);
+    CHECK(std::abs((blankLay.pillRect.right - blankLay.pillRect.left) - OmniboxOverlay::fieldMaxWidth) < 0.1f);
+
+    // Inline top address bar must remain editable even when the active tab is a blank New Tab
+    const D2D1_RECT_F blankAddrBarR = D2D1::RectF(100.0f, 6.0f, 320.0f, 30.0f);
+    ctrl.openThisTab(true);
+    CHECK(ctrl.isInlineEdit() && ctrl.isShowing());
+    const auto blankInlineLay = OmniboxOverlay::computeLayout(stageR, winR, blankAddrBarR, ctrl, prefs, false);
+    CHECK(blankInlineLay.visible && !blankInlineLay.overlay &&
+          std::abs(blankInlineLay.pillRect.left - blankAddrBarR.left) < 0.1f);
+    ctrl.openBlank();
+
+    // fieldOnWindow centers on window @ 24% height
+    tabs.navigate(tabs.activeTabId(), "https://example.com");
+    prefs.setFieldOnWindow(true);
+    ctrl.openThisTab(false);
+    OmniboxOverlay overlay;
+    overlay.setFocused(true);
+    overlay.syncFromController(ctrl, true);
+    CHECK(overlay.selStart() == 0 && overlay.selEnd() == std::string("example.com").size());
+    OmniboxOverlay::Callbacks omniCb;
+    overlay.handleChar(L'y', ctrl, omniCb);
+    overlay.handleChar(L't', ctrl, omniCb);
+    CHECK(ctrl.typed() == "yt" && overlay.caretPos() == 2);
+    CHECK(overlay.handleKeyDown(nullptr, VK_LEFT, false, false, false, ctrl, omniCb));
+    CHECK(overlay.caretPos() == 1);
+    CHECK(overlay.handleKeyDown(nullptr, VK_BACK, false, false, false, ctrl, omniCb));
+    CHECK(ctrl.typed() == "t" && overlay.caretPos() == 0);
+    overlay.handleChar(L'y', ctrl, omniCb);
+    overlay.handleKeyDown(nullptr, VK_RIGHT, false, false, false, ctrl, omniCb);
+    CHECK(ctrl.typed() == "yt");
+    const auto overLay = OmniboxOverlay::computeLayout(stageR, winR, std::nullopt, ctrl, prefs, false);
+    CHECK(overLay.visible && overLay.overlay && !overLay.showBreath && overLay.hasSiteOffer);
+    CHECK(std::abs(overLay.pillRect.top - (winR.bottom * 0.24f)) < 1.0f);
+    const D2D1_RECT_F addrBarR = D2D1::RectF(100.0f, 6.0f, 320.0f, 30.0f);
+    ctrl.openThisTab(true);
+    ctrl.setTyped("yt", false, false);
+    const auto inlineLay = OmniboxOverlay::computeLayout(stageR, winR, addrBarR, ctrl, prefs, false);
+    CHECK(inlineLay.visible && !inlineLay.overlay &&
+          std::abs(inlineLay.pillRect.left - addrBarR.left) < 0.1f &&
+          inlineLay.listRect.top > addrBarR.bottom);
+
+    // InternalPageView search & clear modal keyboard handling
+    InternalPageView ipv;
+    const auto histPage = InternalPage::parse("search://history");
+    ipv.onPageActivated(*histPage);
+    InternalPageView::Callbacks ipCb;
+    ipv.handleChar(L'g', ipCb);
+    ipv.handleChar(L'i', ipCb);
+    CHECK(ipv.searchQuery() == "gi");
+    ipv.handleKeyDown(VK_BACK, ipCb);
+    CHECK(ipv.searchQuery() == "g");
+    ipv.setClearingModalOpen(true);
+    CHECK(ipv.isClearingModalOpen());
+    ipv.handleKeyDown(VK_ESCAPE, ipCb);
+    CHECK(!ipv.isClearingModalOpen());
+
+    hist.clearAll();
+    bm.clearAll();
+    sites.forget();
+    Disk::drain();
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -530,6 +619,7 @@ int main() {
     if (testFaviconStore() != 0) return 1;
     if (testOmniboxAndTabManagerIntegration() != 0) return 1;
     if (testBookmarksBarAndHomeView() != 0) return 1;
+    if (testOmniboxOverlayAndInternalPageView() != 0) return 1;
     std::cout << "G4Tests passed.\n";
     return 0;
 }

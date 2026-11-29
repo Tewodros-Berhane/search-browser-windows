@@ -66,7 +66,7 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> decodeJpegBitmap(ID2D1DeviceContext* ctx,
 void PageStage::syncLayout(engine::TabManager& manager, const RECT& cardBoundsPx) {
     const engine::Tab* act = manager.activeTab();
     const uint64_t activeId = act ? act->id() : 0;
-    const bool showLiveWeb = act && !act->isBlank() && !act->failureMessage().has_value();
+    const bool showLiveWeb = act && act->isWeb() && !act->isBlank() && !act->failureMessage().has_value();
 
     for (const auto& t : manager.tabs()) {
         if (!t) continue;

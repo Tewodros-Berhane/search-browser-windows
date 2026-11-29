@@ -448,7 +448,8 @@ void TabManager::reload(uint64_t id, bool preserveFailure) {
     if (!tab) return;
     if (tab->isBlank()) return;
     const std::string retryUrl = tab->failedUrl();
-    if (!preserveFailure) {
+    const bool keepFailure = preserveFailure || (tab->failureMessage().has_value() && !retryUrl.empty());
+    if (!keepFailure) {
         tab->setFailure(std::nullopt);
     }
     auto* host = hostFor(id);
@@ -676,6 +677,7 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         Tab* t = findTab(tabId);
         if (!t) return;
         const std::string url = wideToUtf8(urlW);
+        if (url.starts_with("chrome-error://")) return;
         t->onNavigationStarted(url);
         t->dnsRetry().going(url, "GET", false);
         loadTurns_.notifyLoadingChanged(tabId, true, [this](uint64_t tid) { return tid == activeTabId_; });
@@ -748,7 +750,7 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         Tab* t = findTab(tabId);
         if (!t) return;
         const std::string url = wideToUtf8(urlW);
-        if (url.empty() || url == "about:blank") return;
+        if (url.empty() || url == "about:blank" || url.starts_with("chrome-error://")) return;
         if (isNewDoc) {
             t->onNavigationCommitted(url);
             if (history_ && !t->isPrivate()) {

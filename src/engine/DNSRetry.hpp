@@ -68,7 +68,7 @@ public:
     uint64_t tabId() const noexcept { return tabId_; }
     const std::string& url() const noexcept { return url_; }
     size_t done() const noexcept { return done_; }
-    bool isPending() const noexcept { return timerArmed_ || waitingForSight_; }
+    bool isPending() const noexcept { return timerArmed_ || waitingForSight_ || retrying_; }
     bool waitingForSight() const noexcept { return waitingForSight_; }
     std::optional<double> nextWaitSeconds() const noexcept { return nextWait_; }
 
@@ -121,6 +121,7 @@ private:
     bool eligible_ = false;
     bool timerArmed_ = false;
     bool waitingForSight_ = false;
+    bool retrying_ = false;
     std::optional<double> nextWait_;
     Clock::time_point deadline_{};
 

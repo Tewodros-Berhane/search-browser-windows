@@ -41,7 +41,7 @@ struct MenuCommandSpec {
     std::string_view alsoCalled;
 };
 
-constexpr std::array<MenuCommandSpec, 19> kMenuCommands{{
+constexpr std::array<MenuCommandSpec, 20> kMenuCommands{{
     {"app.settings", "Settings…", "Ctrl+,", false, ""},
     {"app.passwords", "Passwords…", "", false, ""},
     {"file.newTab", "New Tab", "Ctrl+T", false, ""},
@@ -52,6 +52,7 @@ constexpr std::array<MenuCommandSpec, 19> kMenuCommands{{
     {"edit.find", "Find in Page…", "Ctrl+F", true, ""},
     {"view.sidebar", "Toggle Sidebar", "Ctrl+B", false, ""},
     {"view.bookmarksBar", "Show Bookmarks Bar", "", false, ""},
+    {"view.addressBar", "Toggle Address Bar", "", false, "always show address bar"},
     {"view.reader", "Reader View", "", true, "reader view"},
     {"view.zoomIn", "Zoom In", "Ctrl++", true, ""},
     {"view.zoomOut", "Zoom Out", "Ctrl+-", true, ""},

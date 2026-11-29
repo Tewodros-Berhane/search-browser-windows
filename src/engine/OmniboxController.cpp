@@ -144,7 +144,7 @@ void OmniboxController::openBlank() {
 
 void OmniboxController::openThisTab(bool inlineEdit, std::string_view prefill) {
     const Tab* active = tabs_.activeTab();
-    if (active && active->isBlank()) {
+    if (!inlineEdit && prefill.empty() && active && active->isBlank()) {
         openBlank();
         return;
     }

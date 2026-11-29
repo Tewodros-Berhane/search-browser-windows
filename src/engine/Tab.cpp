@@ -175,7 +175,9 @@ void Tab::onNavigationStarted(std::string_view targetUrl) {
         behind_ = std::move(internalPage_);
         internalPage_.reset();
     }
-    if (!dnsRetry_.isPending() || failedUrl_ != url_) {
+    // `Tab.swift:2233`: keep the failure card visible while retrying/reloading the same failed URL
+    // until the navigation actually commits or completes otherwise.
+    if (failedUrl_.empty() || failedUrl_ != url_ || !failure_.has_value()) {
         failure_.reset();
         failedUrl_.clear();
     }

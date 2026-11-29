@@ -882,6 +882,7 @@ void WebViewHost::initialize(HWND hwnd, IDCompositionVisual* containerVisual, co
                                     if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) {
                                         settings->put_AreDefaultContextMenusEnabled(TRUE);
                                         settings->put_IsStatusBarEnabled(FALSE);
+                                        settings->put_IsBuiltInErrorPageEnabled(FALSE);
                                         ComPtr<ICoreWebView2Settings4> settings4;
                                         if (SUCCEEDED(settings.As(&settings4)) && settings4) {
                                             settings4->put_IsPasswordAutosaveEnabled(FALSE);

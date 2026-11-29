@@ -174,6 +174,7 @@ std::string_view DNSRetry::failed(std::string_view url,
                                   bool inSight,
                                   const std::function<bool(std::string_view hostLower)>& isKnownHost,
                                   Clock::time_point now) {
+    retrying_ = false;
     if (url_.empty() || url_ != url) {
         stop();
         url_ = std::string(url);
@@ -208,6 +209,7 @@ std::string_view DNSRetry::failed(std::string_view url,
 void DNSRetry::stop() noexcept {
     timerArmed_ = false;
     waitingForSight_ = false;
+    retrying_ = false;
     nextWait_.reset();
     url_.clear();
     eligible_ = false;
@@ -216,7 +218,7 @@ void DNSRetry::stop() noexcept {
 bool DNSRetry::fire(bool inSight,
                     std::string_view activeFailedUrl,
                     const ReloadFn& reloadFn) {
-    if (!isPending()) {
+    if (!timerArmed_ && !waitingForSight_) {
         return false;
     }
     timerArmed_ = false;
@@ -229,6 +231,7 @@ bool DNSRetry::fire(bool inSight,
         return false;
     }
     waitingForSight_ = false;
+    retrying_ = true;
     ++done_;
     if (reloadFn) {
         reloadFn(tabId_);

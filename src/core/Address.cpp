@@ -115,8 +115,14 @@ bool defaultRegistrySchemeHandlerExists(std::string_view schemeLower) {
 
 std::string percentEncodeFilePath(std::string_view utf8Path) {
     std::string out = "file://";
-    if (!utf8Path.empty() && utf8Path[0] != '/') out.push_back('/');
-    for (unsigned char c : utf8Path) {
+    const bool isUnc = utf8Path.starts_with("\\\\") || utf8Path.starts_with("//");
+    std::string_view src = utf8Path;
+    if (isUnc) {
+        src.remove_prefix(2);
+    } else if (!src.empty() && src[0] != '/') {
+        out.push_back('/');
+    }
+    for (unsigned char c : src) {
         if (c == '\\') {
             out.push_back('/');
         } else if (isAsciiAlnum(static_cast<char>(c)) || c == '-' || c == '_' || c == '.' || c == '~' ||
@@ -192,16 +198,22 @@ std::optional<UrlParts> Address::parseUrl(std::string_view raw) {
             if (closeBracket == std::string_view::npos) return std::nullopt;
             out.host = Fuzzy::toLowerAscii(hostPort.substr(0, closeBracket + 1));
             std::string_view after = hostPort.substr(closeBracket + 1);
-            if (after.starts_with(':')) out.port = std::string(after.substr(1));
+            if (!after.empty()) {
+                if (!after.starts_with(':') || after.size() == 1) return std::nullopt;
+                out.port = std::string(after.substr(1));
+            }
         } else {
             const size_t portColon = hostPort.rfind(':');
             if (portColon != std::string_view::npos) {
                 out.host = Fuzzy::toLowerAscii(hostPort.substr(0, portColon));
-                out.port = std::string(hostPort.substr(portColon + 1));
+                std::string_view portView = hostPort.substr(portColon + 1);
+                if (portView.empty()) return std::nullopt;
+                out.port = std::string(portView);
             } else {
                 out.host = Fuzzy::toLowerAscii(hostPort);
             }
         }
+        if (out.host.empty()) return std::nullopt;
         if (!out.port.empty()) {
             for (char c : out.port) {
                 if (c < '0' || c > '9') return std::nullopt;
@@ -299,7 +311,10 @@ std::optional<std::string> Address::fileUrl(std::string_view typed) {
 
 std::optional<std::string> Address::url(std::string_view typed) {
     const std::string text = Fuzzy::trimWhitespace(typed);
-    if (text.empty() || text.find(' ') != std::string::npos) return std::nullopt;
+    if (text.empty()) return std::nullopt;
+    for (unsigned char ch : text) {
+        if (ch <= 0x20 || ch == 0x7F) return std::nullopt;
+    }
 
     if (const size_t sep = text.find("://"); sep != std::string_view::npos) {
         if (sep == 0) return std::nullopt;
@@ -312,7 +327,8 @@ std::optional<std::string> Address::url(std::string_view typed) {
 
     const std::string lower = Fuzzy::toLowerAscii(text);
     if (lower.starts_with("about:") || lower.starts_with("data:")) {
-        return text;
+        const size_t colon = text.find(':');
+        return lower.substr(0, colon) + text.substr(colon);
     }
 
     // Extract authority portion before /, ?, or #.
@@ -321,7 +337,9 @@ std::optional<std::string> Address::url(std::string_view typed) {
     if (head.find('@') != std::string_view::npos) return std::nullopt;
 
     if (head.starts_with("[::1]")) {
-        return "http://" + text;
+        auto parsed = parseUrl("http://" + text);
+        if (!parsed) return std::nullopt;
+        return buildUrl(*parsed);
     }
 
     const size_t colonPos = head.find(':');
@@ -360,14 +378,17 @@ std::string Address::editable(std::string_view pageUrl) {
     const size_t sep = full.find("://");
     if (sep == std::string_view::npos) return full;
 
-    std::string candidate = full.substr(sep + 3);
+    const std::string base = full.substr(sep + 3);
+    std::string stripped = base;
     if (parsed->path == "/" && !parsed->query.has_value() && !parsed->fragment.has_value()) {
-        if (!candidate.empty() && candidate.back() == '/') candidate.pop_back();
+        if (!stripped.empty() && stripped.back() == '/') stripped.pop_back();
     }
 
-    const auto roundTrip = url(candidate);
-    if (roundTrip && (*roundTrip == full || *roundTrip + "/" == full)) {
-        return candidate;
+    for (const std::string& candidate : {stripped, base}) {
+        const auto roundTrip = url(candidate);
+        if (roundTrip && (*roundTrip == full || *roundTrip + "/" == full)) {
+            return candidate;
+        }
     }
     return full;
 }
@@ -429,16 +450,20 @@ bool Address::isLocalHost(std::string_view hostLower) noexcept {
 }
 
 std::string Address::registrableDomain(std::string_view hostLower) {
-    const std::string clean = Fuzzy::toLowerAscii(hostLower);
+    std::string clean = Fuzzy::toLowerAscii(hostLower);
+    while (!clean.empty() && clean.front() == '.') clean.erase(clean.begin());
+    while (!clean.empty() && clean.back() == '.') clean.pop_back();
     if (clean.empty()) return {};
     std::array<uint8_t, 4> octets{};
     if (parseIpv4Octets(clean, octets) || clean == "localhost") return clean;
 
+    const std::string_view cleanView = clean;
     std::vector<std::string_view> parts;
     size_t pos = 0;
-    while (pos <= clean.size()) {
-        const size_t dot = clean.find('.', pos);
-        const std::string_view label = (dot == std::string_view::npos) ? clean.substr(pos) : clean.substr(pos, dot - pos);
+    while (pos <= cleanView.size()) {
+        const size_t dot = cleanView.find('.', pos);
+        const std::string_view label =
+            (dot == std::string_view::npos) ? cleanView.substr(pos) : cleanView.substr(pos, dot - pos);
         if (!label.empty()) parts.push_back(label);
         if (dot == std::string_view::npos) break;
         pos = dot + 1;
@@ -448,12 +473,29 @@ std::string Address::registrableDomain(std::string_view hostLower) {
     static constexpr std::array<std::string_view, 8> kSecondLevel{
         "co", "com", "org", "net", "edu", "gov", "ac", "ne",
     };
+    // Common multi-label hosting suffixes (`github.io`, `gitlab.io`, `pages.dev`, `vercel.app`, `herokuapp.com`, `appspot.com`).
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kMultiLabelPublicSuffixes{{
+        {"github", "io"},
+        {"gitlab", "io"},
+        {"pages", "dev"},
+        {"vercel", "app"},
+        {"herokuapp", "com"},
+        {"appspot", "com"},
+    }};
     const std::string_view tld = parts.back();
     const std::string_view sld = parts[parts.size() - 2];
     bool takeThree = false;
     if (tld.size() == 2) {
         for (auto s : kSecondLevel) {
             if (sld == s) {
+                takeThree = true;
+                break;
+            }
+        }
+    }
+    if (!takeThree) {
+        for (const auto& [psSld, psTld] : kMultiLabelPublicSuffixes) {
+            if (sld == psSld && tld == psTld) {
                 takeThree = true;
                 break;
             }

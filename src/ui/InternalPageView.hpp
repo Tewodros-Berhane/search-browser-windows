@@ -6,6 +6,7 @@
 #include "core/Preferences.hpp"
 #include "core/SettingsIndex.hpp"
 #include "engine/FaviconStore.hpp"
+#include "ui/TextFieldKit.hpp"
 #include "engine/TabManager.hpp"
 
 #include <d2d1_1.h>
@@ -53,24 +54,36 @@ public:
                 bool isDark);
 
     bool onMouseMove(float xDip, float yDip);
+    void clearHover() noexcept { hoveredHitIndex_ = -1; huntField_.clearDrag(); }
+    bool tick(double dtSeconds, bool reducedMotion);
+    bool needsTick() const noexcept { return huntField_.needsTick(); }
+    void unfocusHunt() noexcept { huntField_.setFocused(false); }
     bool onLeftClick(float xDip,
                      float yDip,
                      bool ctrlHeld,
                      const core::InternalPage& page,
                      core::History& history,
                      core::Bookmarks& bookmarks,
-                     const Callbacks& cb);
+                     const Callbacks& cb,
+                     bool doubleClick = false);
+    bool onLeftUp() noexcept { return huntField_.onLeftUp(); }
+    bool onRightClick(HWND hwnd, float xDip, float yDip, float dpiScale, const Callbacks& cb);
     bool onMouseWheel(int wheelDelta, const D2D1_RECT_F& stageDip);
-    bool handleKeyDown(UINT vk, const Callbacks& cb);
+    bool handleKeyDown(HWND hwnd, UINT vk, bool ctrlHeld, bool shiftHeld, const Callbacks& cb);
+    bool handleKeyDown(UINT vk, const Callbacks& cb) { return handleKeyDown(nullptr, vk, false, false, cb); }
     bool handleChar(wchar_t ch, const Callbacks& cb);
 
-    const std::string& searchQuery() const noexcept { return query_; }
+    const std::string& searchQuery() const noexcept { return queryCache_; }
+    bool isHuntFocused() const noexcept { return huntField_.isFocused(); }
+    bool wantsIBeamCursor(float xDip, float yDip) const noexcept;
+    bool wantsHandCursor(float xDip, float yDip) const noexcept;
     bool isClearingModalOpen() const noexcept { return clearSheetOpen_; }
     void setClearingModalOpen(bool open) noexcept { clearSheetOpen_ = open; }
 
 private:
     struct HitItem {
         enum class Kind {
+            HuntBox,
             HistoryRow,
             HistoryRemove,
             ToggleClearSheet,
@@ -92,7 +105,9 @@ private:
                                const std::string& key);
 
     core::InternalPageKind currentKind_ = core::InternalPageKind::History;
-    std::string query_;
+    InlineTextField huntField_;
+    std::string queryCache_;
+    D2D1_RECT_F lastHuntRect_{};
     float scrollY_ = 0.0f;
     float contentHeight_ = 0.0f;
     bool clearSheetOpen_ = false;

@@ -260,7 +260,14 @@ void PageStage::renderOverlay(ID2D1DeviceContext* ctx,
 
     const auto btn = troubleRetryRect(cardDip);
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(btn.left, btn.top, btn.right, btn.bottom), 7.0f, 7.0f);
-    if (btnBrush) ctx->FillRoundedRectangle(rr, btnBrush.Get());
+    if (retryHovered_) {
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBr;
+        ctx->CreateSolidColorBrush(toD2D(design::Palette::ink.resolve(isDark).withAlpha(0.14f)), &hoverBr);
+        if (hoverBr) ctx->FillRoundedRectangle(rr, hoverBr.Get());
+        else if (btnBrush) ctx->FillRoundedRectangle(rr, btnBrush.Get());
+    } else if (btnBrush) {
+        ctx->FillRoundedRectangle(rr, btnBrush.Get());
+    }
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> btnFmt;
     dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -272,6 +279,22 @@ void PageStage::renderOverlay(ID2D1DeviceContext* ctx,
         const D2D1_RECT_F r{btn.left, btn.top, btn.right, btn.bottom};
         ctx->DrawTextW(L"Try Again", 9, btnFmt.Get(), r, inkBrush.Get());
     }
+}
+
+bool PageStage::onMouseMove(float xDip, float yDip, const D2D1_RECT_F& cardDip, const engine::Tab* activeTab) {
+    const bool next = wantsHandCursor(xDip, yDip, cardDip, activeTab);
+    if (next != retryHovered_) {
+        retryHovered_ = next;
+        return true;
+    }
+    return false;
+}
+
+bool PageStage::wantsHandCursor(float xDip, float yDip, const D2D1_RECT_F& cardDip, const engine::Tab* activeTab) const noexcept {
+    if (!activeTab || !activeTab->failureMessage().has_value()) {
+        return false;
+    }
+    return troubleRetryRect(cardDip).contains(xDip, yDip);
 }
 
 bool PageStage::handleClick(float xDip, float yDip, const D2D1_RECT_F& cardDip, const engine::Tab* activeTab) const {

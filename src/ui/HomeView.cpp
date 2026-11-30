@@ -14,21 +14,7 @@ namespace search::ui {
 
 namespace {
 
-std::wstring utf8ToWide(std::string_view u8) {
-    if (u8.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), w.data(), n);
-    return w;
-}
-
-std::string wideCharToUtf8(wchar_t ch) {
-    wchar_t src[2]{ch, 0};
-    char out[8]{};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, src, 1, out, sizeof(out), nullptr, nullptr);
-    return n > 0 ? std::string(out, static_cast<size_t>(n)) : std::string{};
-}
+using textkit::utf8ToWide;
 
 D2D1_COLOR_F toD2D(const design::RGBA& c) noexcept {
     return D2D1::ColorF(c.r, c.g, c.b, c.a);
@@ -235,11 +221,10 @@ void HomeView::renderBackdrop(ID2D1DeviceContext* ctx,
     if (bg.kind == core::HomeThemeKind::Gradient) {
         const float cx = (stageDip.left + stageDip.right) * 0.5f;
         const float cy = (stageDip.top + stageDip.bottom) * 0.5f;
-        const float halfW = (stageDip.right - stageDip.left) * 0.5f;
-        const float halfH = (stageDip.bottom - stageDip.top) * 0.5f;
+        const float half = std::max(stageDip.right - stageDip.left, stageDip.bottom - stageDip.top) * 0.5f;
         const float rad = static_cast<float>(bg.angleDeg * 3.141592653589793 / 180.0);
-        const float dx = std::cos(rad) * halfW;
-        const float dy = std::sin(rad) * halfH;
+        const float dx = std::cos(rad) * half;
+        const float dy = std::sin(rad) * half;
 
         D2D1_GRADIENT_STOP stops[2] = {
             {0.0f, toD2D(bg.colorA)},
@@ -446,7 +431,7 @@ void HomeView::renderContent(ID2D1DeviceContext* ctx,
         brush->SetColor(toD2D(hairline));
         ctx->DrawRoundedRectangle(cr, brush.Get(), 1.0f);
 
-        auto drawField = [&](const D2D1_RECT_F& r, const std::string& val, const wchar_t* placeholder, bool active) {
+        auto drawField = [&](const D2D1_RECT_F& r, InlineTextField& field, const wchar_t* placeholder, bool active) {
             const D2D1_ROUNDED_RECT fr = D2D1::RoundedRect(r, 7.0f, 7.0f);
             brush->SetColor(toD2D(design::Palette::wash.resolve(isDark)));
             ctx->FillRoundedRectangle(fr, brush.Get());
@@ -454,16 +439,13 @@ void HomeView::renderContent(ID2D1DeviceContext* ctx,
                 brush->SetColor(toD2D(ink.withAlpha(0.35f)));
                 ctx->DrawRoundedRectangle(fr, brush.Get(), 1.0f);
             }
-            if (fmt12) {
-                const std::wstring w = val.empty() ? std::wstring(placeholder) : utf8ToWide(val);
-                brush->SetColor(toD2D(val.empty() ? muted : ink));
-                ctx->DrawText(w.c_str(), static_cast<UINT32>(w.size()), fmt12.Get(),
-                              D2D1::RectF(r.left + 8.0f, r.top, r.right - 8.0f, r.bottom), brush.Get());
-            }
+            const D2D1_RECT_F textR = D2D1::RectF(r.left + 8.0f, r.top, r.right - 8.0f, r.bottom);
+            field.render(ctx, dwrite, brush.Get(), textR, 12.0f, placeholder,
+                         toD2D(ink), toD2D(muted), toD2D(ink.withAlpha(0.16f)), toD2D(ink));
         };
 
-        drawField(editor_.nameRect, editor_.name, L"Name", editor_.activeField == 0);
-        drawField(editor_.addressRect, editor_.address, L"example.com", editor_.activeField == 1);
+        drawField(editor_.nameRect, nameField_, L"Name", editor_.activeField == 0);
+        drawField(editor_.addressRect, addressField_, L"example.com", editor_.activeField == 1);
 
         if (!editor_.error.empty() && fmt12) {
             const std::wstring errW = utf8ToWide(editor_.error);
@@ -474,19 +456,20 @@ void HomeView::renderContent(ID2D1DeviceContext* ctx,
                           brush.Get());
         }
 
-        auto drawBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, const design::RGBA& color) {
+        auto drawBtn = [&](int btnIdx, const D2D1_RECT_F& r, const wchar_t* label, const design::RGBA& color) {
             if (!fmt12) return;
             fmt12->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            brush->SetColor(toD2D(design::Palette::wash.resolve(isDark)));
+            const bool hov = (hoveredEditorBtn_ == btnIdx);
+            brush->SetColor(toD2D(hov ? ink.withAlpha(0.14f) : design::Palette::wash.resolve(isDark)));
             ctx->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f), brush.Get());
             brush->SetColor(toD2D(color));
             ctx->DrawText(label, static_cast<UINT32>(wcslen(label)), fmt12.Get(), r, brush.Get());
         };
         if (editor_.editingTileId) {
-            drawBtn(editor_.removeBtnRect, L"Remove", design::Palette::unsafe.resolve(isDark));
+            drawBtn(2, editor_.removeBtnRect, L"Remove", design::Palette::unsafe.resolve(isDark));
         }
-        drawBtn(editor_.cancelBtnRect, L"Cancel", muted);
-        drawBtn(editor_.saveBtnRect, editor_.editingTileId ? L"Save" : L"Add", ink);
+        drawBtn(1, editor_.cancelBtnRect, L"Cancel", muted);
+        drawBtn(0, editor_.saveBtnRect, editor_.editingTileId ? L"Save" : L"Add", ink);
     }
 }
 
@@ -505,10 +488,19 @@ void HomeView::computeEditorRects(const D2D1_RECT_F& stageDip) {
     editor_.cancelBtnRect = D2D1::RectF(left + w - 148.0f, btnY, left + w - 84.0f, btnY + 26.0f);
 }
 
+void HomeView::syncEditorStrings() {
+    editor_.name = nameField_.textUtf8();
+    editor_.address = addressField_.textUtf8();
+}
+
 void HomeView::openAddEditor() {
     editor_ = HomeTileEditorState{};
     editor_.open = true;
-    editor_.activeField = 1;
+    editor_.activeField = 0;
+    nameField_.setTextUtf8("", false);
+    addressField_.setTextUtf8("", false);
+    nameField_.setFocused(true);
+    addressField_.setFocused(false);
     computeEditorRects(lastStageDip_);
 }
 
@@ -519,12 +511,27 @@ void HomeView::openEditEditor(const core::HomeTile& tile) {
     editor_.name = tile.title;
     editor_.address = core::Address::editable(tile.url);
     editor_.activeField = 0;
+    nameField_.setTextUtf8(editor_.name, true);
+    addressField_.setTextUtf8(editor_.address, false);
+    nameField_.setFocused(true);
+    addressField_.setFocused(false);
     computeEditorRects(lastStageDip_);
 }
 
 void HomeView::closeEditor() {
     editor_.open = false;
     editor_.error.clear();
+    nameField_.setFocused(false);
+    addressField_.setFocused(false);
+}
+
+bool HomeView::tick(double dtSeconds, bool reducedMotion) noexcept {
+    if (!editor_.open) return false;
+    return activeEditorField().tick(dtSeconds, reducedMotion);
+}
+
+bool HomeView::needsTick() const noexcept {
+    return editor_.open && activeEditorField().needsTick();
 }
 
 bool HomeView::submitEditor(core::Bookmarks& bookmarks) {
@@ -561,19 +568,35 @@ bool HomeView::onMouseMove(float xDip, float yDip, core::Bookmarks& bookmarks, c
     }
 
     if (dragging_ && lastLayout_.showsTiles) {
-        size_t targetIdx = 0;
+        size_t validIdx = 0;
         for (size_t i = 0; i < lastLayout_.tileChips.size(); ++i) {
             if (lastLayout_.tileChips[i].isAddButton) continue;
             if (pointInRect(xDip, yDip, lastLayout_.tileChips[i].rect)) {
-                const float midX = (lastLayout_.tileChips[i].rect.left + lastLayout_.tileChips[i].rect.right) * 0.5f;
-                targetIdx = (xDip > midX) ? i + 1 : i;
-                if (bookmarks.moveTile(draggingTileId_, targetIdx) && cb.onInvalidate) {
-                    cb.onInvalidate();
+                if (lastLayout_.tileChips[i].tile.id != draggingTileId_) {
+                    if (bookmarks.moveTile(draggingTileId_, validIdx) && cb.onInvalidate) {
+                        cb.onInvalidate();
+                    }
                 }
                 break;
             }
+            ++validIdx;
         }
         return true;
+    }
+
+    if (editor_.open) {
+        if (activeEditorField().onMouseMove(xDip)) {
+            return true;
+        }
+        int nextBtn = -1;
+        if (pointInRect(xDip, yDip, editor_.saveBtnRect)) nextBtn = 0;
+        else if (pointInRect(xDip, yDip, editor_.cancelBtnRect)) nextBtn = 1;
+        else if (editor_.editingTileId && pointInRect(xDip, yDip, editor_.removeBtnRect)) nextBtn = 2;
+        if (nextBtn != hoveredEditorBtn_) {
+            hoveredEditorBtn_ = nextBtn;
+            return true;
+        }
+        return false;
     }
 
     int nextHover = -1;
@@ -608,10 +631,45 @@ bool HomeView::onMouseMove(float xDip, float yDip, core::Bookmarks& bookmarks, c
     return false;
 }
 
-bool HomeView::onMouseDown(float xDip, float yDip, bool rightButton) {
+bool HomeView::wantsIBeamCursor(float xDip, float yDip) const noexcept {
+    if (!editor_.open) return false;
+    return pointInRect(xDip, yDip, editor_.nameRect) || pointInRect(xDip, yDip, editor_.addressRect);
+}
+
+bool HomeView::wantsHandCursor(float xDip, float yDip) const noexcept {
     if (editor_.open) {
-        if (pointInRect(xDip, yDip, editor_.nameRect)) { editor_.activeField = 0; return true; }
-        if (pointInRect(xDip, yDip, editor_.addressRect)) { editor_.activeField = 1; return true; }
+        return pointInRect(xDip, yDip, editor_.saveBtnRect) ||
+               pointInRect(xDip, yDip, editor_.cancelBtnRect) ||
+               (editor_.editingTileId && pointInRect(xDip, yDip, editor_.removeBtnRect));
+    }
+    if (lastLayout_.showsGrid) {
+        for (const auto& cell : lastLayout_.gridCells) {
+            if (pointInRect(xDip, yDip, cell.rect)) return true;
+        }
+    } else if (lastLayout_.showsTiles) {
+        for (const auto& chip : lastLayout_.tileChips) {
+            if (pointInRect(xDip, yDip, chip.rect) || (!chip.isAddButton && pointInRect(xDip, yDip, chip.removeRect))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool HomeView::onMouseDown(float xDip, float yDip, bool rightButton, bool doubleClick) {
+    if (editor_.open) {
+        if (pointInRect(xDip, yDip, editor_.nameRect)) {
+            editor_.activeField = 0;
+            addressField_.setFocused(false);
+            nameField_.onLeftDown(xDip, doubleClick);
+            return true;
+        }
+        if (pointInRect(xDip, yDip, editor_.addressRect)) {
+            editor_.activeField = 1;
+            nameField_.setFocused(false);
+            addressField_.onLeftDown(xDip, doubleClick);
+            return true;
+        }
         if (pointInRect(xDip, yDip, editor_.cardRect)) return true;
         return false;
     }
@@ -650,6 +708,9 @@ bool HomeView::onMouseUp(HWND hwnd,
     if (wasDragging) return true;
 
     if (editor_.open) {
+        if (activeEditorField().onLeftUp()) {
+            return true;
+        }
         if (editor_.editingTileId && pointInRect(xDip, yDip, editor_.removeBtnRect)) {
             bookmarks.remove(*editor_.editingTileId);
             closeEditor();
@@ -711,6 +772,24 @@ bool HomeView::handleRightClick(HWND hwnd,
                                 core::Bookmarks& bookmarks,
                                 bool isPrivate,
                                 const Callbacks& cb) {
+    if (editor_.open) {
+        int fieldIdx = -1;
+        if (pointInRect(xDip, yDip, editor_.nameRect)) fieldIdx = 0;
+        else if (pointInRect(xDip, yDip, editor_.addressRect)) fieldIdx = 1;
+        if (fieldIdx < 0) return pointInRect(xDip, yDip, editor_.cardRect);
+        editor_.activeField = fieldIdx;
+        nameField_.setFocused(fieldIdx == 0);
+        addressField_.setFocused(fieldIdx == 1);
+        const size_t maxBytes = (fieldIdx == 0) ? core::Bookmarks::maxTileNameLength : core::Bookmarks::maxTileUrlBytes;
+        bool changed = false;
+        activeEditorField().showContextMenu(hwnd, xDip, yDip, dpiScale, maxBytes, changed);
+        if (changed) {
+            syncEditorStrings();
+            editor_.error.clear();
+        }
+        if (cb.onInvalidate) cb.onInvalidate();
+        return true;
+    }
     if (!lastLayout_.showsTiles || isPrivate) return false;
     const HomeTileChipLayout* hit = nullptr;
     for (const auto& chip : lastLayout_.tileChips) {
@@ -746,8 +825,10 @@ bool HomeView::handleRightClick(HWND hwnd,
     return true;
 }
 
-bool HomeView::handleKeyDown(UINT vk,
+bool HomeView::handleKeyDown(HWND hwnd,
+                             UINT vk,
                              bool ctrlHeld,
+                             bool shiftHeld,
                              bool altHeld,
                              core::Bookmarks& bookmarks,
                              bool isPrivate,
@@ -760,17 +841,32 @@ bool HomeView::handleKeyDown(UINT vk,
         }
         if (vk == VK_TAB) {
             editor_.activeField = 1 - editor_.activeField;
+            nameField_.setFocused(editor_.activeField == 0);
+            addressField_.setFocused(editor_.activeField == 1);
+            activeEditorField().selectAll();
             if (cb.onInvalidate) cb.onInvalidate();
             return true;
         }
         if (vk == VK_RETURN) {
-            submitEditor(bookmarks);
+            if (editor_.activeField == 0 && core::Fuzzy::trimWhitespace(editor_.address).empty()) {
+                editor_.activeField = 1;
+                nameField_.setFocused(false);
+                addressField_.setFocused(true);
+            } else {
+                submitEditor(bookmarks);
+            }
             if (cb.onInvalidate) cb.onInvalidate();
             return true;
         }
-        if (vk == VK_BACK) {
-            std::string& field = (editor_.activeField == 0) ? editor_.name : editor_.address;
-            if (!field.empty()) field.pop_back();
+        const size_t maxBytes = (editor_.activeField == 0)
+                                    ? core::Bookmarks::maxTileNameLength
+                                    : core::Bookmarks::maxTileUrlBytes;
+        bool textChanged = false;
+        if (activeEditorField().handleKeyDown(hwnd, vk, ctrlHeld, shiftHeld, maxBytes, textChanged)) {
+            if (textChanged) {
+                syncEditorStrings();
+                editor_.error.clear();
+            }
             if (cb.onInvalidate) cb.onInvalidate();
             return true;
         }
@@ -786,12 +882,17 @@ bool HomeView::handleKeyDown(UINT vk,
         if (cb.onReturnFocusToOmnibox) cb.onReturnFocusToOmnibox();
         return true;
     }
-    if (ctrlHeld && !isPrivate && (vk == VK_LEFT || vk == VK_RIGHT)) {
+    int tileCount = 0;
+    for (const auto& c : lastLayout_.tileChips) {
+        if (!c.isAddButton) ++tileCount;
+    }
+    if (ctrlHeld && !isPrivate && (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN)) {
         const auto& chip = lastLayout_.tileChips[static_cast<size_t>(idx)];
-        if (!chip.isAddButton) {
-            const int dest = (vk == VK_LEFT) ? std::max(0, idx - 1) : std::min(n - 1, idx + 1);
+        if (!chip.isAddButton && tileCount > 1) {
+            const bool backward = (vk == VK_LEFT || vk == VK_UP);
+            const int dest = backward ? std::max(0, idx - 1) : std::min(tileCount - 1, idx + 1);
             if (dest != idx) {
-                bookmarks.moveTile(chip.tile.id, static_cast<size_t>(dest + (dest > idx ? 1 : 0)));
+                bookmarks.moveTile(chip.tile.id, static_cast<size_t>(dest));
                 focusedChipIndex_ = dest;
                 if (cb.onInvalidate) cb.onInvalidate();
             }
@@ -811,7 +912,9 @@ bool HomeView::handleKeyDown(UINT vk,
     const auto& chip = lastLayout_.tileChips[static_cast<size_t>(idx)];
     if ((vk == VK_BACK || vk == VK_DELETE) && !isPrivate && !chip.isAddButton) {
         bookmarks.remove(chip.tile.id);
-        focusedChipIndex_.reset();
+        const int remaining = std::max(0, n - 1);
+        if (remaining > 0) focusedChipIndex_ = std::min(idx, remaining - 1);
+        else focusedChipIndex_.reset();
         if (cb.onInvalidate) cb.onInvalidate();
         return true;
     }
@@ -833,14 +936,12 @@ bool HomeView::handleKeyDown(UINT vk,
 }
 
 bool HomeView::handleChar(wchar_t ch) {
-    if (!editor_.open || ch < 0x20 || ch == 0x7F) return false;
-    const std::string s = wideCharToUtf8(ch);
-    if (s.empty()) return false;
-    if (editor_.activeField == 0) {
-        if (editor_.name.size() < core::Bookmarks::maxTileNameLength) editor_.name += s;
-    } else {
-        if (editor_.address.size() < core::Bookmarks::maxTileUrlBytes) editor_.address += s;
-    }
+    if (!editor_.open) return false;
+    const size_t maxBytes = (editor_.activeField == 0)
+                                ? core::Bookmarks::maxTileNameLength
+                                : core::Bookmarks::maxTileUrlBytes;
+    if (!activeEditorField().handleChar(ch, maxBytes)) return false;
+    syncEditorStrings();
     editor_.error.clear();
     return true;
 }

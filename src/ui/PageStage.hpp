@@ -53,10 +53,15 @@ public:
                        bool isDark,
                        const engine::Tab* activeTab);
 
+    bool onMouseMove(float xDip, float yDip, const D2D1_RECT_F& cardDip, const engine::Tab* activeTab);
+    void clearHover() noexcept { retryHovered_ = false; }
+    bool wantsHandCursor(float xDip, float yDip, const D2D1_RECT_F& cardDip, const engine::Tab* activeTab) const noexcept;
     bool handleClick(float xDip, float yDip, const D2D1_RECT_F& cardDip, const engine::Tab* activeTab) const;
 
 private:
     void ensureCoverBitmap(ID2D1DeviceContext* ctx, const engine::Tab* activeTab);
+
+    bool retryHovered_ = false;
 
     uint64_t lastActiveTabId_ = 0;
     float coverAlpha_ = 0.0f;

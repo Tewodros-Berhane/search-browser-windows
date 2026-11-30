@@ -126,7 +126,7 @@ bool MainWindow::create(HINSTANCE instance,
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &MainWindow::wndProc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -244,8 +244,11 @@ bool MainWindow::create(HINSTANCE instance,
 
     omniboxCtrl_ = std::make_unique<engine::OmniboxController>(
         *prefs_, *tabManager_, history_.get(), bookmarks_.get(), siteSearch_.get());
+    omniboxCtrl_->setUiDispatcher([this](std::function<void()> fn) {
+        enqueueUiTask(std::move(fn));
+    });
     omniboxCtrl_->setOnAsyncUpdated([this]() {
-        enqueueUiTask([this]() { renderFrame(); });
+        renderFrame();
     });
 
     bookmarks_->setChangedCallback([this]() {
@@ -452,6 +455,10 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        if (msg == WM_LBUTTONUP && internalPageView_.onLeftUp()) {
+            renderFrame();
+            return 0;
+        }
         if (msg == WM_LBUTTONUP && omniboxCtrl_ && omniboxCtrl_->isShowing()) {
             const float scale = dpiScaleFor(hwnd_);
             const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
@@ -463,7 +470,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
         }
-        if (msg == WM_LBUTTONUP && homeView_.lastLayout().showsTiles && bookmarks_ && tabManager_) {
+        if (msg == WM_LBUTTONUP && (homeView_.lastLayout().showsTiles || homeView_.editor().open) && bookmarks_ && tabManager_) {
             const float scale = dpiScaleFor(hwnd_);
             const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
             const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
@@ -471,8 +478,22 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const auto* act = tabManager_->activeTab();
             const bool isPriv = act ? act->isPrivate() : false;
             if (homeView_.onMouseUp(hwnd_, xDip, yDip, ctrl, false, scale, *bookmarks_, isPriv, makeHomeViewCallbacks())) {
+                if (homeView_.editor().open) omniboxOverlay_.setFocused(false);
+                if (homeView_.needsTick()) ensureAnimTimer();
                 renderFrame();
                 return 0;
+            }
+        }
+        if (msg == WM_LBUTTONUP && homeView_.lastLayout().showsGrid && bookmarks_ && tabManager_) {
+            const float scale = dpiScaleFor(hwnd_);
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const auto* act = tabManager_->activeTab();
+            if (act && act->isBlank()) {
+                if (homeView_.onMouseUp(hwnd_, xDip, yDip, ctrl, false, scale, *bookmarks_, act->isPrivate(), makeHomeViewCallbacks())) {
+                    return 0;
+                }
             }
         }
         if (tabManager_) {
@@ -492,6 +513,18 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
             if (omniboxOverlay_.onLeftDown(xDip, yDip, msg == WM_LBUTTONDBLCLK, *omniboxCtrl_, makeOmniboxCallbacks())) {
+                homeView_.clearFocus();
+                internalPageView_.unfocusHunt();
+                SetFocus(hwnd_);
+                ensureAnimTimer();
+                renderFrame();
+                return 0;
+            }
+            if (msg == WM_LBUTTONDBLCLK && hasAddressLineDip_ &&
+                xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
+                yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom) {
+                omniboxOverlay_.setFocused(true);
+                omniboxOverlay_.selectAll(*omniboxCtrl_);
                 SetFocus(hwnd_);
                 ensureAnimTimer();
                 renderFrame();
@@ -501,12 +534,22 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 omniboxCtrl_->dismiss();
                 syncActiveTabMode();
                 renderFrame();
+            } else if (omniboxCtrl_->isOverlay()) {
+                omniboxCtrl_->dismiss();
+                omniboxOverlay_.setFocused(false);
+                if (tabManager_) {
+                    if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
+                }
+                renderFrame();
+                return 0;
             }
         }
         if (hasAddressLineDip_ &&
             xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
             yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom &&
             omniboxCtrl_) {
+            homeView_.clearFocus();
+            internalPageView_.unfocusHunt();
             omniboxCtrl_->openThisTab(true);
             omniboxOverlay_.setFocused(true);
             omniboxOverlay_.syncFromController(*omniboxCtrl_, true);
@@ -516,9 +559,11 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (hasBookmarksBarDip_ && bookmarks_ &&
+            xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
             yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
             if (bookmarksBar_.handleLeftClick(hwnd_, xDip, yDip, ctrl, shift, false, scale,
                                               *bookmarks_, bookmarksBar_.lastLayout(), makeBookmarksBarCallbacks())) {
+                internalPageView_.unfocusHunt();
                 renderFrame();
                 return 0;
             }
@@ -529,29 +574,28 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (tabManager_) {
             const auto* act = tabManager_->activeTab();
-            if (act && act->isBlank() && omniboxCtrl_ && omniboxCtrl_->typed().empty()) {
-                if (homeView_.onMouseDown(xDip, yDip, false)) {
+            if (act && act->isBlank() &&
+                (homeView_.editor().open || (omniboxCtrl_ && omniboxCtrl_->typed().empty()))) {
+                if (homeView_.onMouseDown(xDip, yDip, false, msg == WM_LBUTTONDBLCLK)) {
+                    SetFocus(hwnd_);
+                    if (homeView_.needsTick()) ensureAnimTimer();
                     renderFrame();
                     return 0;
-                }
-                const auto& gl = homeView_.lastLayout();
-                if (gl.showsGrid) {
-                    for (const auto& cell : gl.gridCells) {
-                        if (xDip >= cell.rect.left && xDip <= cell.rect.right &&
-                            yDip >= cell.rect.top && yDip <= cell.rect.bottom && cell.bookmark.url) {
-                            openUrlFromChrome(*cell.bookmark.url, ctrl, !ctrl || shift);
-                            return 0;
-                        }
-                    }
                 }
             }
             if (act && act->internalPage() && history_ && bookmarks_) {
                 if (const auto ip = core::InternalPage::parse(act->internalPage()->url)) {
+                    const bool wasHunt = internalPageView_.isHuntFocused();
                     if (internalPageView_.onLeftClick(xDip, yDip, ctrl, *ip, *history_, *bookmarks_,
-                                                      makeInternalPageCallbacks())) {
+                                                      makeInternalPageCallbacks(), msg == WM_LBUTTONDBLCLK)) {
+                        omniboxOverlay_.setFocused(false);
+                        SetFocus(hwnd_);
+                        if (internalPageView_.needsTick()) ensureAnimTimer();
                         renderFrame();
                         return 0;
                     }
+                    internalPageView_.unfocusHunt();
+                    if (wasHunt) renderFrame();
                 }
             }
         }
@@ -572,8 +616,22 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 renderFrame();
                 return 0;
             }
+            if (omniboxCtrl_->isInlineEdit()) {
+                omniboxCtrl_->dismiss();
+                syncActiveTabMode();
+                renderFrame();
+            } else if (omniboxCtrl_->isOverlay()) {
+                omniboxCtrl_->dismiss();
+                omniboxOverlay_.setFocused(false);
+                if (tabManager_) {
+                    if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
+                }
+                renderFrame();
+                return 0;
+            }
         }
         if (hasBookmarksBarDip_ && prefs_ && bookmarks_ &&
+            xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
             yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
             if (bookmarksBar_.handleRightClick(hwnd_, xDip, yDip, scale, *prefs_, *bookmarks_,
                                                bookmarksBar_.lastLayout(), makeBookmarksBarCallbacks())) {
@@ -585,6 +643,15 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const auto* act = tabManager_->activeTab();
             if (act && act->isBlank() &&
                 homeView_.handleRightClick(hwnd_, xDip, yDip, scale, *bookmarks_, act->isPrivate(), makeHomeViewCallbacks())) {
+                if (homeView_.editor().open) omniboxOverlay_.setFocused(false);
+                if (homeView_.needsTick()) ensureAnimTimer();
+                renderFrame();
+                return 0;
+            }
+            if (act && act->internalPage() &&
+                internalPageView_.onRightClick(hwnd_, xDip, yDip, scale, makeInternalPageCallbacks())) {
+                omniboxOverlay_.setFocused(false);
+                if (internalPageView_.needsTick()) ensureAnimTimer();
                 renderFrame();
                 return 0;
             }
@@ -604,6 +671,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (hasBookmarksBarDip_ && bookmarks_ &&
+            xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
             yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
             if (bookmarksBar_.handleLeftClick(hwnd_, xDip, yDip, ctrl, shift, true, scale,
                                               *bookmarks_, bookmarksBar_.lastLayout(), makeBookmarksBarCallbacks())) {
@@ -682,6 +750,10 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
+                if (omniboxCtrl_->isOverlay() && !omniboxCtrl_->isInlineEdit()) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    return TRUE;
+                }
             }
             if (hasAddressLineDip_ &&
                 xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
@@ -689,7 +761,39 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                 return TRUE;
             }
+            if (hasBookmarksBarDip_ &&
+                xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
+                yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom &&
+                bookmarksBar_.wantsHandCursor(xDip, yDip, bookmarksBar_.lastLayout())) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
             if (tabManager_) {
+                const auto* act = tabManager_->activeTab();
+                if (pageStage_.wantsHandCursor(xDip, yDip, lastCardDip_, act)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+                if (act && act->isBlank()) {
+                    if (homeView_.wantsIBeamCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                        return TRUE;
+                    }
+                    if (homeView_.wantsHandCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+                if (act && act->internalPage()) {
+                    if (internalPageView_.wantsIBeamCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                        return TRUE;
+                    }
+                    if (internalPageView_.wantsHandCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
                 if (auto* host = tabManager_->activeHost()) {
                     if (host->applyCursorIfInBounds(pt)) {
                         return TRUE;
@@ -743,22 +847,36 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const float scale = dpiScaleFor(hwnd_);
         const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
         const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        const bool scrimBlocks = omniboxCtrl_ && omniboxCtrl_->isOverlay() && !omniboxCtrl_->isInlineEdit();
         if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
             needRedraw |= omniboxOverlay_.onMouseMove(xDip, yDip, *omniboxCtrl_);
         }
-        if (hasBookmarksBarDip_) {
+        if (!scrimBlocks && hasBookmarksBarDip_ &&
+            xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
+            yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
             needRedraw |= bookmarksBar_.onMouseMove(xDip, yDip, bookmarksBar_.lastLayout());
+        } else {
+            bookmarksBar_.clearHover();
         }
-        if (tabManager_ && bookmarks_) {
+        if (!scrimBlocks && tabManager_ && bookmarks_) {
             const auto* act = tabManager_->activeTab();
             if (act && act->isBlank()) {
                 needRedraw |= homeView_.onMouseMove(xDip, yDip, *bookmarks_, makeHomeViewCallbacks());
             } else if (act && act->internalPage()) {
                 needRedraw |= internalPageView_.onMouseMove(xDip, yDip);
+            } else {
+                internalPageView_.clearHover();
             }
+        } else {
+            internalPageView_.clearHover();
+        }
+        if (!scrimBlocks && tabManager_) {
+            needRedraw |= pageStage_.onMouseMove(xDip, yDip, lastCardDip_, tabManager_->activeTab());
+        } else {
+            pageStage_.clearHover();
         }
         if (needRedraw) renderFrame();
-        if (tabManager_) {
+        if (!scrimBlocks && tabManager_) {
             if (auto* host = tabManager_->activeHost()) {
                 host->sendMouseMessage(msg, wParam, lParam, hwnd_);
             }
@@ -768,26 +886,36 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CHAR: {
         const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (homeView_.editor().open && homeView_.handleChar(ch)) {
+            if (homeView_.needsTick()) ensureAnimTimer();
+            renderFrame();
+            return 0;
+        }
         if (omniboxCtrl_ && omniboxCtrl_->isShowing() && omniboxOverlay_.isFocused()) {
             if (omniboxOverlay_.handleChar(ch, *omniboxCtrl_, makeOmniboxCallbacks())) {
                 ensureAnimTimer();
                 return 0;
             }
         }
-        if (homeView_.handleChar(ch)) {
-            renderFrame();
-            return 0;
-        }
         if (tabManager_) {
             const auto* act = tabManager_->activeTab();
-            if (act && act->internalPage()) {
-                if (internalPageView_.handleChar(ch, makeInternalPageCallbacks())) return 0;
+            if (act && act->internalPage() && internalPageView_.isHuntFocused()) {
+                if (internalPageView_.handleChar(ch, makeInternalPageCallbacks())) {
+                    if (internalPageView_.needsTick()) ensureAnimTimer();
+                    return 0;
+                }
             }
         }
         break;
     }
 
     case WM_MOUSELEAVE:
+        bookmarksBar_.clearHover();
+        omniboxOverlay_.clearHover();
+        internalPageView_.clearHover();
+        pageStage_.clearHover();
+        if (bookmarks_) homeView_.onMouseMove(-1000.0f, -1000.0f, *bookmarks_, makeHomeViewCallbacks());
+        renderFrame();
         if (tabManager_) {
             if (auto* host = tabManager_->activeHost()) {
                 host->sendMouseMessage(msg, wParam, lParam, hwnd_);
@@ -1034,6 +1162,9 @@ LRESULT MainWindow::handleHitTest(LPARAM lParam) const {
         if (hasAddressLineDip_ &&
             xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
             yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom) {
+            return HTCLIENT;
+        }
+        if (omniboxCtrl_ && omniboxCtrl_->isOverlay() && !omniboxCtrl_->isInlineEdit()) {
             return HTCLIENT;
         }
         if (yDip < band) {
@@ -1733,10 +1864,16 @@ void MainWindow::stepAnimations() {
         omniboxOverlay_.tick(dt, policy, *omniboxCtrl_);
         omniAnim = omniboxOverlay_.needsTick(*omniboxCtrl_);
     }
-    if (!sideAnim && !fsAnim && !stageAnim && !omniAnim) {
+    const bool ipBlink = internalPageView_.tick(dt, policy.reduced());
+    const bool ipNeedsTick = internalPageView_.needsTick();
+    const bool homeBlink = homeView_.tick(dt, policy.reduced());
+    const bool homeNeedsTick = homeView_.needsTick();
+    if (!sideAnim && !fsAnim && !stageAnim && !omniAnim && !ipNeedsTick && !homeNeedsTick) {
         KillTimer(hwnd_, kAnimTimerId);
     }
-    renderFrame();
+    if (sideAnim || fsAnim || stageAnim || omniAnim || ipBlink || homeBlink) {
+        renderFrame();
+    }
 }
 
 void MainWindow::enqueueUiTask(std::function<void()> fn) {
@@ -1875,9 +2012,9 @@ void MainWindow::executeAddressCommand(const core::AddressCommand& cmd) {
             bookmarks_->addCurrent(act->label(), act->url());
         }
     } else if (cmd.id == "history.clearData") {
-        internalPageView_.setClearingModalOpen(true);
         if (const auto ip = core::InternalPage::parse("search://history")) {
             tabManager_->openInternalPage(*ip, false);
+            internalPageView_.setClearingModalOpen(true);
         }
     }
     renderFrame();
@@ -1946,6 +2083,7 @@ OmniboxOverlay::Callbacks MainWindow::makeOmniboxCallbacks() {
     };
     cb.onFocusHomeTiles = [this]() {
         if (homeView_.focusFirstTile()) {
+            omniboxOverlay_.setFocused(false);
             SetFocus(hwnd_);
             renderFrame();
         }
@@ -2004,6 +2142,7 @@ InternalPageView::Callbacks MainWindow::makeInternalPageCallbacks() {
     };
     cb.onHistoryCleared = [this]() {
         if (siteSearch_) siteSearch_->forget();
+        if (favicons_) favicons_->clearAll();
     };
     cb.onClearCache = [this]() {
         if (favicons_) favicons_->clearAll();
@@ -2038,9 +2177,11 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
-    if (bookmarks_ && tabManager_ && !ctrl && !shift && !alt && homeView_.editor().open) {
+    if (bookmarks_ && tabManager_ && !alt && homeView_.editor().open) {
         const auto* act = tabManager_->activeTab();
-        if (homeView_.handleKeyDown(vk, ctrl, alt, *bookmarks_, act ? act->isPrivate() : false, makeHomeViewCallbacks())) {
+        if (homeView_.handleKeyDown(hwnd_, vk, ctrl, shift, alt, *bookmarks_, act ? act->isPrivate() : false,
+                                    makeHomeViewCallbacks())) {
+            if (homeView_.needsTick()) ensureAnimTimer();
             renderFrame();
             return true;
         }
@@ -2052,10 +2193,15 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
             return true;
         }
     }
-    if (tabManager_) {
+    const bool omniOverlayActive = omniboxCtrl_ && omniboxCtrl_->isOverlay() && omniboxOverlay_.isFocused();
+    if (tabManager_ && !omniOverlayActive) {
         const auto* act = tabManager_->activeTab();
-        if (act && act->internalPage() && !ctrl && !alt) {
-            if (internalPageView_.handleKeyDown(vk, makeInternalPageCallbacks())) return true;
+        if (act && act->internalPage() && !alt &&
+            (internalPageView_.isHuntFocused() || (vk == VK_ESCAPE && internalPageView_.isClearingModalOpen()))) {
+            if (internalPageView_.handleKeyDown(hwnd_, vk, ctrl, shift, makeInternalPageCallbacks())) {
+                if (internalPageView_.needsTick()) ensureAnimTimer();
+                return true;
+            }
         }
     }
 
@@ -2078,6 +2224,7 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         return true;
     }
     if (ctrl && !shift && vk == 'T') {
+        if (isRepeat) return true;
         if (omniboxCtrl_ && tabManager_) {
             const auto* act = tabManager_->activeTab();
             if (prefs_ && prefs_->floatingNewTab() && act && !act->isBlank()) {
@@ -2087,6 +2234,8 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
                     omniboxOverlay_.syncFromController(*omniboxCtrl_, false);
                     SetFocus(hwnd_);
                     ensureAnimTimer();
+                } else if (auto* host = tabManager_->activeHost()) {
+                    host->moveFocus(true);
                 }
                 renderFrame();
             } else {
@@ -2124,9 +2273,19 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
     }
     if (ctrl && shift && vk == VK_DELETE) {
         if (tabManager_) {
-            internalPageView_.setClearingModalOpen(true);
             if (const auto ip = core::InternalPage::parse("search://history")) {
                 tabManager_->openInternalPage(*ip, false);
+                internalPageView_.setClearingModalOpen(true);
+                renderFrame();
+            }
+        }
+        return true;
+    }
+    if (ctrl && !shift && vk == 'D') {
+        if (bookmarks_ && tabManager_) {
+            if (const auto* act = tabManager_->activeTab(); act && core::History::isWeb(act->url())) {
+                bookmarks_->addCurrent(act->label(), act->url());
+                renderFrame();
             }
         }
         return true;
@@ -2279,9 +2438,16 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
                 esc == engine::EscapeOutcome::UnlockedSiteChip) {
                 omniboxOverlay_.syncFromController(*omniboxCtrl_, false);
             } else {
-                omniboxOverlay_.setFocused(false);
-                if (tabManager_) {
-                    if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
+                const bool stillBlank = tabManager_ && tabManager_->activeTab() && tabManager_->activeTab()->isBlank();
+                if (stillBlank) {
+                    omniboxCtrl_->openBlank();
+                    omniboxOverlay_.setFocused(true);
+                    omniboxOverlay_.syncFromController(*omniboxCtrl_, false);
+                } else {
+                    omniboxOverlay_.setFocused(false);
+                    if (tabManager_) {
+                        if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
+                    }
                 }
             }
             renderFrame();

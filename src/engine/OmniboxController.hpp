@@ -43,7 +43,8 @@ struct OmniboxOffer {
     std::optional<core::AddressCommand> command;
 
     bool isPlace() const noexcept {
-        return kind == Kind::Visited || kind == Kind::Bookmark || kind == Kind::Known || kind == Kind::Open;
+        return kind == Kind::Visited || kind == Kind::Searched ||
+               kind == Kind::Bookmark || kind == Kind::Known || kind == Kind::Open;
     }
     bool isCommand() const noexcept { return kind == Kind::Command; }
 };
@@ -141,6 +142,7 @@ public:
     std::vector<OmniboxOffer> buildTabOffers(std::string_view query, bool includePinnedSplit = true) const;
 
     void setOnAsyncUpdated(std::function<void()> cb);
+    void setUiDispatcher(std::function<void(std::function<void()>)> dispatch);
 
 private:
     void rebuildOffers(bool allowAsyncSuggest);
@@ -178,6 +180,7 @@ private:
     uint64_t refusals_ = 0;
     uint64_t lastSuggestRound_ = 0;
     std::function<void()> onAsyncUpdated_;
+    std::function<void(std::function<void()>)> uiDispatch_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 

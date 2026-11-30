@@ -108,6 +108,7 @@ add_library(search_engine STATIC
     src/ui/InternalPageView.cpp
     src/ui/OmniboxOverlay.cpp
     src/ui/PageStage.cpp
+    src/ui/TextFieldKit.cpp
 )
 target_link_libraries(search_engine PUBLIC search_core search_ui_base)
 if(WIN32)

@@ -205,11 +205,9 @@ History::History(std::filesystem::path storageFile)
             while (!stopping_) {
                 saveCv_.wait(lock, [this] { return stopping_ || saveGeneration_ > 0; });
                 if (stopping_) break;
-                const uint64_t gen = saveGeneration_;
-                if (saveCv_.wait_for(lock, std::chrono::milliseconds(coalesceSaveMs),
-                                     [this, gen] { return stopping_ || saveGeneration_ != gen; })) {
-                    continue;
-                }
+                saveCv_.wait_for(lock, std::chrono::milliseconds(coalesceSaveMs),
+                                 [this] { return stopping_; });
+                if (stopping_) break;
                 saveGeneration_ = 0;
                 if (owed_) {
                     writeToDiskLocked(false, currentUnixSeconds());
@@ -223,6 +221,9 @@ History::~History() {
     {
         std::scoped_lock lock(mutex_);
         stopping_ = true;
+        if (owed_) {
+            writeToDiskLocked(true, currentUnixSeconds());
+        }
         saveCv_.notify_all();
     }
     if (saveThread_.joinable()) saveThread_.join();
@@ -298,6 +299,7 @@ void History::forget(std::string_view key) {
         // Rebuild pageTexts + prefixWeights cleanly.
         pageTexts_.clear();
         prefixWeights_.clear();
+        visitContrib_.clear();
         for (const auto& v : visits_) updatePageTextLocked(v);
         owed_ = true;
         scheduleSaveLocked();
@@ -313,6 +315,7 @@ void History::clearAll() {
         visits_.clear();
         pageTexts_.clear();
         prefixWeights_.clear();
+        visitContrib_.clear();
         owed_ = false;
         saveGeneration_ = 0;
         if (!storageFile_.empty()) Disk::remove(storageFile_);
@@ -324,7 +327,7 @@ void History::clearAll() {
 void History::flush(double nowUnix) {
     {
         std::scoped_lock lock(mutex_);
-        if (!owed_ && visits_.empty()) return;
+        if (!owed_) return;
         writeToDiskLocked(true, nowUnix);
     }
     Disk::drain();
@@ -367,7 +370,9 @@ std::vector<HistorySuggestion> History::suggestions(std::string_view typed,
                                                     double nowUnix) const {
     std::vector<HistorySuggestion> out;
     if (limit == 0) return out;
-    const std::string needle = Fuzzy::toLowerAscii(Fuzzy::trimWhitespace(typed));
+    const std::string rawTrimmed = Fuzzy::trimWhitespace(typed);
+    if (rawTrimmed.empty()) return out;
+    const std::string needle = stripped(rawTrimmed);
     const auto words = Fuzzy::splitWordsLower(needle);
     if (words.empty()) return out;
 
@@ -375,9 +380,10 @@ std::vector<HistorySuggestion> History::suggestions(std::string_view typed,
 
     struct Candidate {
         HistorySuggestion sug;
+        size_t editableLen = 0;
     };
     std::vector<Candidate> exactHits;
-    std::vector<Candidate> fuzzyCandidates;
+    std::vector<Candidate> fuzzyPool;
     std::unordered_set<std::string> visitedHosts;
     std::unordered_set<std::string> seenKeys;
 
@@ -418,12 +424,8 @@ std::vector<HistorySuggestion> History::suggestions(std::string_view typed,
             if (seenKeys.insert(v.key).second) {
                 const double score = static_cast<double>(*fit) * std::log(2.0 + pop);
                 exactHits.push_back(Candidate{HistorySuggestion{
-                    v.key, v.url, v.title, false, pt.isHomepage, *fit, score}});
+                    v.key, v.url, v.title, false, pt.isHomepage, *fit, score}, pt.address.size()});
             }
-        } else if (needle.size() >= 3 && Fuzzy::match(words, pt.findableLower) == 0) {
-            const double score = std::log(2.0 + pop);
-            fuzzyCandidates.push_back(Candidate{HistorySuggestion{
-                v.key, v.url, v.title, false, pt.isHomepage, 1, score}});
         }
     }
 
@@ -435,16 +437,14 @@ std::vector<HistorySuggestion> History::suggestions(std::string_view typed,
         const std::string findable = Fuzzy::toLowerAscii(title) + " " + hostStr;
         if (const auto fit = computeFit(hostStr, findable)) {
             exactHits.push_back(Candidate{HistorySuggestion{
-                fullUrl, fullUrl, std::string(title), true, true, *fit, static_cast<double>(*fit) * knownScoreBase}});
-        } else if (needle.size() >= 3 && Fuzzy::match(words, findable) == 0) {
-            fuzzyCandidates.push_back(Candidate{HistorySuggestion{
-                fullUrl, fullUrl, std::string(title), true, true, 1, knownScoreBase}});
+                fullUrl, fullUrl, std::string(title), true, true, *fit, static_cast<double>(*fit) * knownScoreBase},
+                hostStr.size()});
         }
     }
 
     auto cmp = [](const Candidate& a, const Candidate& b) {
         if (a.sug.score != b.sug.score) return a.sug.score > b.sug.score;
-        return a.sug.key.size() < b.sug.key.size();
+        return a.editableLen < b.editableLen;
     };
     std::stable_sort(exactHits.begin(), exactHits.end(), cmp);
     for (auto& c : exactHits) {
@@ -452,9 +452,36 @@ std::vector<HistorySuggestion> History::suggestions(std::string_view typed,
         if (out.size() >= limit) return out;
     }
 
-    if (out.size() < limit && needle.size() >= 3) {
-        std::stable_sort(fuzzyCandidates.begin(), fuzzyCandidates.end(), cmp);
-        for (auto& c : fuzzyCandidates) {
+    // Only scan fuzzy typos when exact/prefix hits did not fill `limit`.
+    if (needle.size() >= 3) {
+        for (const auto& v : visits_) {
+            if (seenKeys.contains(v.key)) continue;
+            const auto ptIt = pageTexts_.find(v.key);
+            if (ptIt == pageTexts_.end()) continue;
+            const auto& pt = ptIt->second;
+            if (Fuzzy::match(words, pt.findableLower) == 0) {
+                double pop = 0.0;
+                if (!pt.trail.empty()) {
+                    auto wIt = prefixWeights_.find(pt.trail.back());
+                    if (wIt != prefixWeights_.end()) pop = std::max(0.0, wIt->second * fade);
+                }
+                const double score = std::log(2.0 + pop);
+                fuzzyPool.push_back(Candidate{HistorySuggestion{
+                    v.key, v.url, v.title, false, pt.isHomepage, 1, score}, pt.address.size()});
+            }
+        }
+        for (const auto& [host, title] : knownSites()) {
+            const std::string hostStr(host);
+            if (visitedHosts.contains(hostStr)) continue;
+            const std::string fullUrl = "https://" + hostStr + "/";
+            const std::string findable = Fuzzy::toLowerAscii(title) + " " + hostStr;
+            if (Fuzzy::match(words, findable) == 0) {
+                fuzzyPool.push_back(Candidate{HistorySuggestion{
+                    fullUrl, fullUrl, std::string(title), true, true, 1, knownScoreBase}, hostStr.size()});
+            }
+        }
+        std::stable_sort(fuzzyPool.begin(), fuzzyPool.end(), cmp);
+        for (auto& c : fuzzyPool) {
             if (!seenKeys.insert(c.sug.key).second) continue;
             out.push_back(std::move(c.sug));
             if (out.size() >= limit) break;
@@ -521,7 +548,13 @@ std::unordered_map<std::string, int> History::visitsTo(const std::vector<std::st
             if (!parsed) continue;
             const std::string vHost = Address::withoutWWW(parsed->host);
             if (!hostMatchesTarget(vHost, tHost)) continue;
-            if (!tPath.empty() && !parsed->path.starts_with(tPath)) continue;
+            if (!tPath.empty()) {
+                if (!parsed->path.starts_with(tPath)) continue;
+                if (parsed->path.size() > tPath.size()) {
+                    const char nextCh = parsed->path[tPath.size()];
+                    if (nextCh != '/' && nextCh != '?' && nextCh != '#') continue;
+                }
+            }
             sum += static_cast<int>(std::min<int64_t>(v.count, 1000000));
         }
         out[target] = sum;
@@ -552,12 +585,24 @@ void History::upsertLocked(const std::string& rawUrl,
 }
 
 void History::updatePageTextLocked(const Visit& v) {
+    if (const auto oldPtIt = pageTexts_.find(v.key); oldPtIt != pageTexts_.end()) {
+        const auto oldContribIt = visitContrib_.find(v.key);
+        const double oldW = (oldContribIt != visitContrib_.end()) ? oldContribIt->second : 0.0;
+        if (oldW > 0.0) {
+            for (const auto& oldPrefix : oldPtIt->second.trail) {
+                auto pw = prefixWeights_.find(oldPrefix);
+                if (pw != prefixWeights_.end()) {
+                    pw->second = std::max(0.0, pw->second - oldW);
+                }
+            }
+        }
+    }
     auto pt = pageText(v.url, v.title);
     const double w = static_cast<double>(v.count) * std::exp((v.last - epochUnix_) / fadingSeconds);
-    // Replace or accumulate weights on rebuild vs increment; simplest exact strategy adds on new build or overwrites via full recompute on prune.
     for (const auto& prefix : pt.trail) {
         prefixWeights_[prefix] += w;
     }
+    visitContrib_[v.key] = w;
     pageTexts_[v.key] = std::move(pt);
 }
 
@@ -584,6 +629,7 @@ void History::pruneLocked(double nowUnix) {
     visits_ = std::move(keptVisits);
     pageTexts_.clear();
     prefixWeights_.clear();
+    visitContrib_.clear();
     for (const auto& v : visits_) updatePageTextLocked(v);
 }
 
@@ -668,6 +714,7 @@ void History::load() {
         }
         pageTexts_.clear();
         prefixWeights_.clear();
+        visitContrib_.clear();
         for (const auto& v : visits_) updatePageTextLocked(v);
         if (strippedLegacyAuth) owed_ = true;
     } catch (...) {

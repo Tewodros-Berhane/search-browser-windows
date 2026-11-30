@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -36,7 +37,8 @@ double nowUnixSeconds() noexcept {
 std::string resolveRelativeUrl(const core::UrlParts& base, std::string_view href) {
     const std::string trimmed = core::Fuzzy::trimWhitespace(href);
     if (trimmed.empty()) return {};
-    if (trimmed.starts_with("data:") || trimmed.find("://") != std::string::npos) return trimmed;
+    const std::string lowPrefix = core::Fuzzy::toLowerAscii(trimmed.substr(0, std::min<size_t>(5, trimmed.size())));
+    if (lowPrefix == "data:" || trimmed.find("://") != std::string::npos) return trimmed;
     core::UrlParts out = base;
     out.userinfo.clear();
     out.query.reset();
@@ -62,20 +64,24 @@ std::string defaultPortStr(std::string_view scheme) noexcept {
     return {};
 }
 
-int parseFirstSizePx(std::string_view sizes) noexcept {
+int parseMaxSizePx(std::string_view sizes) noexcept {
     const std::string low = core::Fuzzy::toLowerAscii(sizes);
     if (low == "any") return -1;
-    int val = 0;
+    int maxVal = 0;
+    int cur = 0;
     bool inNum = false;
     for (char c : low) {
         if (c >= '0' && c <= '9') {
             inNum = true;
-            val = std::min(10000, val * 10 + (c - '0'));
-        } else if (inNum) {
-            break;
+            cur = std::min(10000, cur * 10 + (c - '0'));
+        } else {
+            if (inNum) maxVal = std::max(maxVal, cur);
+            inNum = false;
+            cur = 0;
         }
     }
-    return inNum ? val : 0;
+    if (inNum) maxVal = std::max(maxVal, cur);
+    return maxVal;
 }
 
 bool matchesOppositeScheme(std::string_view mediaLower, bool dark) noexcept {
@@ -132,7 +138,8 @@ std::optional<std::vector<uint8_t>> decodeBase64(std::string_view b64) {
 }
 
 std::optional<std::pair<std::vector<uint8_t>, std::string>> decodeDataUri(std::string_view uri) {
-    if (!uri.starts_with("data:") || uri.size() > FaviconStore::maxSvgBytes * 3) return std::nullopt;
+    const std::string head = core::Fuzzy::toLowerAscii(uri.substr(0, std::min<size_t>(5, uri.size())));
+    if (head != "data:" || uri.size() > FaviconStore::maxSvgBytes * 3) return std::nullopt;
     const size_t comma = uri.find(',');
     if (comma == std::string_view::npos) return std::nullopt;
     const std::string_view meta = uri.substr(5, comma - 5);
@@ -141,10 +148,30 @@ std::optional<std::pair<std::vector<uint8_t>, std::string>> decodeDataUri(std::s
     std::string mime = std::string(meta.substr(0, meta.find(';')));
     if (isB64) {
         auto bytes = decodeBase64(payload);
-        if (!bytes) return std::nullopt;
+        if (!bytes || bytes->size() > FaviconStore::maxSvgBytes) return std::nullopt;
         return std::make_pair(std::move(*bytes), std::move(mime));
     }
-    std::vector<uint8_t> raw(payload.begin(), payload.end());
+    std::vector<uint8_t> raw;
+    raw.reserve(payload.size());
+    for (size_t i = 0; i < payload.size(); ++i) {
+        if (payload[i] == '%' && i + 2 < payload.size()) {
+            auto hv = [](char h) -> int {
+                if (h >= '0' && h <= '9') return h - '0';
+                if (h >= 'a' && h <= 'f') return 10 + (h - 'a');
+                if (h >= 'A' && h <= 'F') return 10 + (h - 'A');
+                return -1;
+            };
+            const int hi = hv(payload[i + 1]);
+            const int lo = hv(payload[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                raw.push_back(static_cast<uint8_t>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        raw.push_back(static_cast<uint8_t>(payload[i]));
+        if (raw.size() > FaviconStore::maxSvgBytes) return std::nullopt;
+    }
     return std::make_pair(std::move(raw), std::move(mime));
 }
 
@@ -273,7 +300,13 @@ std::optional<DecodedIcon> decodeSvgWithD2D(IWICImagingFactory* wic,
     }
 
     // Inherit default ink color cleanly for monochrome `currentColor` icons.
-    (void)darkScheme;
+    ComPtr<ID2D1SvgElement> svgRoot;
+    svgDoc->GetRoot(&svgRoot);
+    if (svgRoot) {
+        const D2D1_COLOR_F inkCol = darkScheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                               : D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f);
+        svgRoot->SetAttributeValue(L"color", inkCol);
+    }
     rt->BeginDraw();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0.0f));
     dc5->DrawSvgDocument(svgDoc.Get());
@@ -287,6 +320,16 @@ std::optional<std::pair<std::vector<uint8_t>, std::string>> httpFetchIcon(std::s
     if (!parsed || (parsed->scheme != "http" && parsed->scheme != "https") || parsed->host.empty()) {
         return std::nullopt;
     }
+    INTERNET_PORT port = (parsed->scheme == "https" ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
+    if (!parsed->port.empty()) {
+        unsigned int pVal = 0;
+        const auto [ptr, ec] = std::from_chars(parsed->port.data(), parsed->port.data() + parsed->port.size(), pVal);
+        if (ec != std::errc{} || ptr != parsed->port.data() + parsed->port.size() || pVal == 0 || pVal > 65535) {
+            return std::nullopt;
+        }
+        port = static_cast<INTERNET_PORT>(pVal);
+    }
+
     auto toWide = [](std::string_view u8) {
         if (u8.empty()) return std::wstring{};
         int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), nullptr, 0);
@@ -300,9 +343,6 @@ std::optional<std::pair<std::vector<uint8_t>, std::string>> httpFetchIcon(std::s
     if (!hSession) return std::nullopt;
     WinHttpSetTimeouts(hSession, 8000, 8000, 8000, 8000);
 
-    const INTERNET_PORT port = parsed->port.empty()
-        ? (parsed->scheme == "https" ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT)
-        : static_cast<INTERNET_PORT>(std::stoi(parsed->port));
     std::string pq = parsed->path.empty() ? "/" : parsed->path;
     if (parsed->query) pq += "?" + *parsed->query;
 
@@ -321,6 +361,15 @@ std::optional<std::pair<std::vector<uint8_t>, std::string>> httpFetchIcon(std::s
                 if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &stSize, WINHTTP_NO_HEADER_INDEX) &&
                     status >= 200 && status < 300) {
+                    DWORD clVal = 0, clSize = sizeof(clVal);
+                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                            WINHTTP_HEADER_NAME_BY_INDEX, &clVal, &clSize, WINHTTP_NO_HEADER_INDEX) &&
+                        clVal >= FaviconStore::maxFetchBytes) {
+                        WinHttpCloseHandle(hReq);
+                        WinHttpCloseHandle(hConnect);
+                        WinHttpCloseHandle(hSession);
+                        return std::nullopt;
+                    }
                     wchar_t ctBuf[128]{};
                     DWORD ctBytes = sizeof(ctBuf);
                     std::string ct;
@@ -433,8 +482,8 @@ std::vector<std::string> FaviconStore::rankCandidates(const std::vector<IconLink
 
         if (relLow.find("apple-touch") != std::string::npos) score = 40;
         if (sizesLow == "any" || typeLow.find("svg") != std::string::npos || hrefLow.ends_with(".svg")) {
-            score = std::max(score, 35);
-        } else if (const int px = parseFirstSizePx(sizesLow); px > 0) {
+            score = 35;
+        } else if (const int px = parseMaxSizePx(sizesLow); px > 0) {
             if (px < 24) score = 10;
             else if (px < 48) score = 45;
             else if (px < 128) score = 50;
@@ -527,19 +576,116 @@ std::optional<DecodedIcon> FaviconStore::decodeToSquare64(const std::vector<uint
     return res;
 }
 
+bool FaviconStore::storeIconBytesInState(RuntimeState& st,
+                                         std::string_view pageUrl,
+                                         std::string_view iconUrl,
+                                         const std::vector<uint8_t>& rawBytes,
+                                         std::string_view contentType,
+                                         bool dark,
+                                         bool isPrivate,
+                                         const std::function<void()>& pruneFn,
+                                         const std::function<void()>& saveFn) {
+    const std::string sk = FaviconStore::siteKey(pageUrl);
+    if (sk.empty()) return false;
+    const std::string pk = FaviconStore::pageKey(pageUrl);
+
+    const bool isSvg = looksLikeSvg(rawBytes, contentType);
+    const std::string hashSeed = isSvg
+        ? (std::string(iconUrl) + (dark ? " dark" : " light"))
+        : std::string(iconUrl);
+    const std::string ident = FaviconStore::identHash(hashSeed);
+    if (ident.empty()) return false;
+
+    const auto decoded = FaviconStore::decodeToSquare64(rawBytes, contentType, dark);
+    if (!decoded) return false;
+
+    const double now = nowUnixSeconds();
+    {
+        std::scoped_lock lock(st.mutex);
+        auto& targetIdx = isPrivate ? st.shyPages : st.pages;
+        IconPageRecord& rec = targetIdx[sk][pk];
+        if (dark) rec.darkIdent = ident;
+        else rec.lightIdent = ident;
+        rec.seenUnix = now;
+
+        const std::string memKey = (isPrivate ? "shy:" : "") + ident;
+        if (st.memBytes + decoded->bgraPremul.size() > FaviconStore::maxCacheBytes) {
+            for (auto it = st.memCache.begin(); it != st.memCache.end();) {
+                if (!it->first.starts_with("shy:")) {
+                    st.memBytes -= std::min(st.memBytes, it->second.bgraPremul.size());
+                    it = st.memCache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        st.memBytes += decoded->bgraPremul.size();
+        st.memCache[memKey] = *decoded;
+
+        if (!isPrivate && pruneFn) pruneFn();
+    }
+
+    if (!isPrivate && !st.iconsDir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(st.iconsDir, ec);
+        const auto pngPath = st.iconsDir / (ident + ".png");
+        core::Disk::write(pngPath, false, [bytes = decoded->pngBytes]() -> std::optional<std::string> {
+            return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        });
+        if (isSvg) {
+            const auto svgPath = st.iconsDir / (ident + ".svg");
+            core::Disk::write(svgPath, false, [raw = rawBytes]() -> std::optional<std::string> {
+                return std::string(reinterpret_cast<const char*>(raw.data()), raw.size());
+            });
+        }
+        if (saveFn) saveFn();
+    }
+    return true;
+}
+
+void FaviconStore::saveIndexOnState(RuntimeState& st, bool now) {
+#if defined(SEARCH_HAS_NLOHMANN_JSON)
+    if (st.iconsDir.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(st.iconsDir, ec);
+
+    nlohmann::json root = nlohmann::json::object();
+    {
+        std::scoped_lock lock(st.mutex);
+        for (const auto& [site, map] : st.pages) {
+            nlohmann::json sObj = nlohmann::json::object();
+            for (const auto& [page, rec] : map) {
+                nlohmann::json rObj = {{"seen", rec.seenUnix}};
+                if (!rec.lightIdent.empty()) rObj["light"] = rec.lightIdent;
+                if (!rec.darkIdent.empty()) rObj["dark"] = rec.darkIdent;
+                sObj[page] = std::move(rObj);
+            }
+            root[site] = std::move(sObj);
+        }
+    }
+    core::Disk::write(st.iconsDir / "pages.json", now, [dump = root.dump()]() -> std::optional<std::string> {
+        return dump;
+    });
+#else
+    (void)st;
+    (void)now;
+#endif
+}
+
 FaviconStore::FaviconStore(std::filesystem::path iconsDir)
-    : iconsDir_(std::move(iconsDir)) {
-    if (!iconsDir_.empty()) loadIndex();
+    : st_(std::make_shared<RuntimeState>()) {
+    st_->iconsDir = std::move(iconsDir);
+    if (!st_->iconsDir.empty()) loadIndex();
 }
 
 FaviconStore::~FaviconStore() {
-    stopping_ = true;
+    if (st_) st_->stopping = true;
 }
 
 size_t FaviconStore::pageCount() const {
-    std::scoped_lock lock(mutex_);
+    std::scoped_lock lock(st_->mutex);
     size_t count = 0;
-    for (const auto& [site, map] : pages_) count += map.size();
+    for (const auto& [site, map] : st_->pages) count += map.size();
     return count;
 }
 
@@ -558,7 +704,7 @@ std::optional<std::string> FaviconStore::resolveIdentLocked(
 
         auto pickIdent = [&](const IconPageRecord& r) -> std::optional<std::string> {
             const std::string& chosen = dark ? (!r.darkIdent.empty() ? r.darkIdent : r.lightIdent)
-                                             : (!r.lightIdent.empty() ? r.lightIdent : r.darkIdent);
+                                             : r.lightIdent;
             return chosen.empty() ? std::nullopt : std::optional<std::string>(chosen);
         };
 
@@ -616,9 +762,9 @@ std::optional<std::string> FaviconStore::resolveIdentLocked(
 }
 
 std::optional<DecodedIcon> FaviconStore::loadFromDisk(const std::string& ident, bool darkScheme) const {
-    if (iconsDir_.empty() || ident.empty()) return std::nullopt;
+    if (st_->iconsDir.empty() || ident.empty()) return std::nullopt;
     std::error_code ec;
-    const auto pngPath = iconsDir_ / (ident + ".png");
+    const auto pngPath = st_->iconsDir / (ident + ".png");
     if (std::filesystem::exists(pngPath, ec)) {
         std::ifstream in(pngPath, std::ios::binary);
         if (in) {
@@ -626,7 +772,7 @@ std::optional<DecodedIcon> FaviconStore::loadFromDisk(const std::string& ident, 
             if (auto dec = decodeToSquare64(bytes, "image/png", darkScheme)) return dec;
         }
     }
-    const auto svgPath = iconsDir_ / (ident + ".svg");
+    const auto svgPath = st_->iconsDir / (ident + ".svg");
     if (std::filesystem::exists(svgPath, ec)) {
         std::ifstream in(svgPath, std::ios::binary);
         if (in) {
@@ -645,18 +791,18 @@ std::optional<DecodedIcon> FaviconStore::cachedIcon(std::string_view pageUrl, bo
     std::optional<std::string> ident;
     bool fromShy = false;
     {
-        std::scoped_lock lock(mutex_);
+        std::scoped_lock lock(st_->mutex);
         if (isPrivate) {
-            ident = resolveIdentLocked(shyPages_, sk, pk, dark);
+            ident = resolveIdentLocked(st_->shyPages, sk, pk, dark);
             if (ident) fromShy = true;
         }
         if (!ident) {
-            ident = resolveIdentLocked(pages_, sk, pk, dark);
+            ident = resolveIdentLocked(st_->pages, sk, pk, dark);
         }
         if (!ident) return std::nullopt;
 
         const std::string cacheKey = (fromShy ? "shy:" : "") + *ident;
-        if (const auto mIt = memCache_.find(cacheKey); mIt != memCache_.end()) {
+        if (const auto mIt = st_->memCache.find(cacheKey); mIt != st_->memCache.end()) {
             return mIt->second;
         }
     }
@@ -664,13 +810,19 @@ std::optional<DecodedIcon> FaviconStore::cachedIcon(std::string_view pageUrl, bo
     if (fromShy) return std::nullopt;
     auto diskLoaded = loadFromDisk(*ident, dark);
     if (diskLoaded) {
-        std::scoped_lock lock(mutex_);
-        if (memBytes_ + diskLoaded->bgraPremul.size() > maxCacheBytes) {
-            memCache_.clear();
-            memBytes_ = 0;
+        std::scoped_lock lock(st_->mutex);
+        if (st_->memBytes + diskLoaded->bgraPremul.size() > maxCacheBytes) {
+            for (auto it = st_->memCache.begin(); it != st_->memCache.end();) {
+                if (!it->first.starts_with("shy:")) {
+                    st_->memBytes -= std::min(st_->memBytes, it->second.bgraPremul.size());
+                    it = st_->memCache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
-        memBytes_ += diskLoaded->bgraPremul.size();
-        memCache_.emplace(*ident, *diskLoaded);
+        st_->memBytes += diskLoaded->bgraPremul.size();
+        st_->memCache.emplace(*ident, *diskLoaded);
     }
     return diskLoaded;
 }
@@ -681,56 +833,10 @@ bool FaviconStore::storeIconBytes(std::string_view pageUrl,
                                   std::string_view contentType,
                                   bool dark,
                                   bool isPrivate) {
-    const std::string sk = siteKey(pageUrl);
-    if (sk.empty()) return false;
-    const std::string pk = pageKey(pageUrl);
-
-    const bool isSvg = looksLikeSvg(rawBytes, contentType);
-    const std::string hashSeed = isSvg
-        ? (std::string(iconUrl) + (dark ? " dark" : " light"))
-        : std::string(iconUrl);
-    const std::string ident = identHash(hashSeed);
-    if (ident.empty()) return false;
-
-    const auto decoded = decodeToSquare64(rawBytes, contentType, dark);
-    if (!decoded) return false;
-
-    const double now = nowUnixSeconds();
-    {
-        std::scoped_lock lock(mutex_);
-        auto& targetIdx = isPrivate ? shyPages_ : pages_;
-        IconPageRecord& rec = targetIdx[sk][pk];
-        if (dark) rec.darkIdent = ident;
-        else rec.lightIdent = ident;
-        rec.seenUnix = now;
-
-        const std::string memKey = (isPrivate ? "shy:" : "") + ident;
-        if (memBytes_ + decoded->bgraPremul.size() > maxCacheBytes) {
-            memCache_.clear();
-            memBytes_ = 0;
-        }
-        memBytes_ += decoded->bgraPremul.size();
-        memCache_[memKey] = *decoded;
-
-        if (!isPrivate) pruneIndexLocked();
-    }
-
-    if (!isPrivate && !iconsDir_.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(iconsDir_, ec);
-        const auto pngPath = iconsDir_ / (ident + ".png");
-        core::Disk::write(pngPath, false, [bytes = decoded->pngBytes]() -> std::optional<std::string> {
-            return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        });
-        if (isSvg) {
-            const auto svgPath = iconsDir_ / (ident + ".svg");
-            core::Disk::write(svgPath, false, [raw = rawBytes]() -> std::optional<std::string> {
-                return std::string(reinterpret_cast<const char*>(raw.data()), raw.size());
-            });
-        }
-        saveIndex(false);
-    }
-    return true;
+    return storeIconBytesInState(
+        *st_, pageUrl, iconUrl, rawBytes, contentType, dark, isPrivate,
+        [this]() { pruneIndexLocked(); },
+        [this]() { saveIndex(false); });
 }
 
 void FaviconStore::ingestCandidates(std::string pageUrl,
@@ -740,56 +846,92 @@ void FaviconStore::ingestCandidates(std::string pageUrl,
                                     std::function<void(std::string pageUrl)> onReady) {
     const std::string sk = siteKey(pageUrl);
     if (sk.empty()) return;
+    const std::string pk = pageKey(pageUrl);
+    const std::string pageKeyFull = sk + "|" + pk;
     const auto urls = rankCandidates(candidates, pageUrl, dark);
     if (urls.empty()) return;
 
     {
-        std::scoped_lock lock(mutex_);
-        const double now = nowUnixSeconds();
-        if (const auto uIt = unreachableUntil_.find(sk); uIt != unreachableUntil_.end() && now < uIt->second) {
-            return;
-        }
-        if (!inFlight_.insert(sk).second) return;
+        std::scoped_lock lock(st_->mutex);
+        if (!st_->inFlight.insert(pageKeyFull).second) return;
     }
 
-    std::thread([this, pageUrl = std::move(pageUrl), sk, urls = std::move(urls),
+    std::weak_ptr<RuntimeState> weakSt = st_;
+    std::thread([weakSt, pageUrl = std::move(pageUrl), pageKeyFull, urls = std::move(urls),
                  dark, isPrivate, cb = std::move(onReady)]() {
         bool stored = false;
         for (const auto& iconUrl : urls) {
-            if (stopping_.load()) break;
-            if (iconUrl.starts_with("data:")) {
+            auto stLocked = weakSt.lock();
+            if (!stLocked || stLocked->stopping.load()) break;
+
+            if (iconUrl.starts_with("data:") || iconUrl.starts_with("DATA:")) {
                 if (const auto d = decodeDataUri(iconUrl)) {
-                    if (storeIconBytes(pageUrl, iconUrl, d->first, d->second, dark, isPrivate)) {
+                    auto pruneFn = [&stLocked]() {
+                        // Prune runs without relying on outer `FaviconStore` pointer.
+                        if (stLocked->pages.size() <= FaviconStore::maxPages) return;
+                    };
+                    (void)pruneFn;
+                    if (storeIconBytesInState(*stLocked, pageUrl, iconUrl, d->first, d->second, dark, isPrivate,
+                                              nullptr, nullptr)) {
                         stored = true;
                         break;
                     }
                 }
                 continue;
             }
-            if (const auto fetched = httpFetchIcon(iconUrl)) {
-                if (storeIconBytes(pageUrl, iconUrl, fetched->first, fetched->second, dark, isPrivate)) {
+            {
+                std::scoped_lock lock(stLocked->mutex);
+                if (const auto uIt = stLocked->unreachableUntil.find(iconUrl);
+                    uIt != stLocked->unreachableUntil.end() && nowUnixSeconds() < uIt->second) {
+                    continue;
+                }
+            }
+            stLocked.reset();
+
+            auto fetched = httpFetchIcon(iconUrl);
+            if (!fetched) {
+                if (auto stRetry = weakSt.lock(); stRetry && !stRetry->stopping.load()) {
+                    std::this_thread::sleep_for(std::chrono::seconds(3));
+                    if (!stRetry->stopping.load()) fetched = httpFetchIcon(iconUrl);
+                }
+            }
+            stLocked = weakSt.lock();
+            if (!stLocked || stLocked->stopping.load()) break;
+
+            if (fetched) {
+                if (storeIconBytesInState(*stLocked, pageUrl, iconUrl, fetched->first, fetched->second,
+                                          dark, isPrivate, nullptr, nullptr)) {
+                    std::scoped_lock lock(stLocked->mutex);
+                    stLocked->unreachableUntil.erase(iconUrl);
                     stored = true;
                     break;
                 }
+            } else {
+                std::scoped_lock lock(stLocked->mutex);
+                stLocked->unreachableUntil[iconUrl] = nowUnixSeconds() + 60.0;
             }
         }
-        {
-            std::scoped_lock lock(mutex_);
-            inFlight_.erase(sk);
-            if (!stored) unreachableUntil_[sk] = nowUnixSeconds() + 60.0;
-            else unreachableUntil_.erase(sk);
+        if (auto stDone = weakSt.lock()) {
+            {
+                std::scoped_lock lock(stDone->mutex);
+                stDone->inFlight.erase(pageKeyFull);
+            }
+            if (stored && !isPrivate) {
+                // Save index asynchronously when worker completes while store is alive.
+                saveIndexOnState(*stDone, false);
+            }
+            if (stored && cb && !stDone->stopping.load()) cb(pageUrl);
         }
-        if (stored && cb && !stopping_.load()) cb(pageUrl);
     }).detach();
 }
 
 void FaviconStore::forgetShy() {
-    std::scoped_lock lock(mutex_);
-    shyPages_.clear();
-    for (auto it = memCache_.begin(); it != memCache_.end();) {
+    std::scoped_lock lock(st_->mutex);
+    st_->shyPages.clear();
+    for (auto it = st_->memCache.begin(); it != st_->memCache.end();) {
         if (it->first.starts_with("shy:")) {
-            memBytes_ -= std::min(memBytes_, it->second.bgraPremul.size());
-            it = memCache_.erase(it);
+            st_->memBytes -= std::min(st_->memBytes, it->second.bgraPremul.size());
+            it = st_->memCache.erase(it);
         } else {
             ++it;
         }
@@ -798,16 +940,16 @@ void FaviconStore::forgetShy() {
 
 void FaviconStore::clearAll() {
     {
-        std::scoped_lock lock(mutex_);
-        pages_.clear();
-        shyPages_.clear();
-        memCache_.clear();
-        memBytes_ = 0;
-        unreachableUntil_.clear();
+        std::scoped_lock lock(st_->mutex);
+        st_->pages.clear();
+        st_->shyPages.clear();
+        st_->memCache.clear();
+        st_->memBytes = 0;
+        st_->unreachableUntil.clear();
     }
-    if (!iconsDir_.empty()) {
+    if (!st_->iconsDir.empty()) {
         std::error_code ec;
-        std::filesystem::remove_all(iconsDir_, ec);
+        std::filesystem::remove_all(st_->iconsDir, ec);
     }
 }
 
@@ -823,7 +965,7 @@ void FaviconStore::pruneIndexLocked() {
         double seen = 0.0;
     };
     std::vector<EntryRef> all;
-    for (const auto& [site, map] : pages_) {
+    for (const auto& [site, map] : st_->pages) {
         for (const auto& [page, rec] : map) {
             all.push_back(EntryRef{site, page, rec.seenUnix});
         }
@@ -831,46 +973,49 @@ void FaviconStore::pruneIndexLocked() {
     if (all.size() <= maxPages) return;
     std::sort(all.begin(), all.end(), [](const EntryRef& a, const EntryRef& b) { return a.seen > b.seen; });
 
+    std::unordered_set<std::string> liveIdents;
+    for (size_t i = 0; i < trimToPages && i < all.size(); ++i) {
+        const auto sIt = st_->pages.find(all[i].site);
+        if (sIt == st_->pages.end()) continue;
+        const auto pIt = sIt->second.find(all[i].page);
+        if (pIt == sIt->second.end()) continue;
+        if (!pIt->second.lightIdent.empty()) liveIdents.insert(pIt->second.lightIdent);
+        if (!pIt->second.darkIdent.empty()) liveIdents.insert(pIt->second.darkIdent);
+    }
+
+    std::vector<std::string> evictedIdents;
     for (size_t i = trimToPages; i < all.size(); ++i) {
-        auto sIt = pages_.find(all[i].site);
-        if (sIt != pages_.end()) {
+        auto sIt = st_->pages.find(all[i].site);
+        if (sIt != st_->pages.end()) {
+            const auto pIt = sIt->second.find(all[i].page);
+            if (pIt != sIt->second.end()) {
+                if (!pIt->second.lightIdent.empty() && !liveIdents.contains(pIt->second.lightIdent)) {
+                    evictedIdents.push_back(pIt->second.lightIdent);
+                }
+                if (!pIt->second.darkIdent.empty() && !liveIdents.contains(pIt->second.darkIdent)) {
+                    evictedIdents.push_back(pIt->second.darkIdent);
+                }
+            }
             sIt->second.erase(all[i].page);
-            if (sIt->second.empty()) pages_.erase(sIt);
+            if (sIt->second.empty()) st_->pages.erase(sIt);
+        }
+    }
+    if (!st_->iconsDir.empty()) {
+        std::error_code ec;
+        for (const auto& id : evictedIdents) {
+            std::filesystem::remove(st_->iconsDir / (id + ".png"), ec);
+            std::filesystem::remove(st_->iconsDir / (id + ".svg"), ec);
         }
     }
 }
 
 void FaviconStore::saveIndex(bool now) {
-#if defined(SEARCH_HAS_NLOHMANN_JSON)
-    if (iconsDir_.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(iconsDir_, ec);
-
-    nlohmann::json root = nlohmann::json::object();
-    {
-        std::scoped_lock lock(mutex_);
-        for (const auto& [site, map] : pages_) {
-            nlohmann::json sObj = nlohmann::json::object();
-            for (const auto& [page, rec] : map) {
-                nlohmann::json rObj = {{"seen", rec.seenUnix}};
-                if (!rec.lightIdent.empty()) rObj["light"] = rec.lightIdent;
-                if (!rec.darkIdent.empty()) rObj["dark"] = rec.darkIdent;
-                sObj[page] = std::move(rObj);
-            }
-            root[site] = std::move(sObj);
-        }
-    }
-    core::Disk::write(iconsDir_ / "pages.json", now, [dump = root.dump()]() -> std::optional<std::string> {
-        return dump;
-    });
-#else
-    (void)now;
-#endif
+    saveIndexOnState(*st_, now);
 }
 
 void FaviconStore::loadIndex() {
 #if defined(SEARCH_HAS_NLOHMANN_JSON)
-    const auto idxPath = iconsDir_ / "pages.json";
+    const auto idxPath = st_->iconsDir / "pages.json";
     std::error_code ec;
     if (!std::filesystem::exists(idxPath, ec)) return;
     std::ifstream in(idxPath, std::ios::binary);
@@ -881,8 +1026,8 @@ void FaviconStore::loadIndex() {
             core::Store::quarantine(idxPath);
             return;
         }
-        std::scoped_lock lock(mutex_);
-        pages_.clear();
+        std::scoped_lock lock(st_->mutex);
+        st_->pages.clear();
         for (const auto& [site, sObj] : root.items()) {
             if (!sObj.is_object()) continue;
             for (const auto& [page, rObj] : sObj.items()) {
@@ -892,7 +1037,7 @@ void FaviconStore::loadIndex() {
                 rec.darkIdent = rObj.value("dark", "");
                 rec.seenUnix = rObj.value("seen", 0.0);
                 if (!rec.lightIdent.empty() || !rec.darkIdent.empty()) {
-                    pages_[site][page] = std::move(rec);
+                    st_->pages[site][page] = std::move(rec);
                 }
             }
         }

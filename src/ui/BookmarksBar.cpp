@@ -346,6 +346,18 @@ void BookmarksBar::clearHover() noexcept {
     hoveredMore_ = false;
 }
 
+bool BookmarksBar::wantsHandCursor(float xDip, float yDip, const BookmarksBarLayout& layout) const noexcept {
+    if (layout.hasMore && pointInRect(xDip, yDip, layout.moreRect)) {
+        return true;
+    }
+    for (const auto& item : layout.items) {
+        if (item.visible && pointInRect(xDip, yDip, item.rect)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<std::string> BookmarksBar::tooltipAt(float xDip,
                                                    float yDip,
                                                    const BookmarksBarLayout& layout,
@@ -414,8 +426,10 @@ void BookmarksBar::showFolderMenu(HWND hwnd,
 
     if (chosen > 0 && chosen < actions.size()) {
         const auto& act = actions[chosen];
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (act.url && callbacks.onOpenUrl) {
-            callbacks.onOpenUrl(*act.url, false, true);
+            callbacks.onOpenUrl(*act.url, ctrl, !ctrl || shift);
         } else if (!act.allUrls.empty() && callbacks.onOpenAll) {
             callbacks.onOpenAll(act.allUrls, false);
         }
@@ -526,8 +540,18 @@ bool BookmarksBar::handleRightClick(HWND hwnd,
         HMENU moveMenu = CreatePopupMenu();
         moveTargets.push_back(std::nullopt);
         AppendMenuW(moveMenu, MF_STRING, kMoveToBase, L"Bookmarks Root");
+        std::function<bool(const models::Bookmark&, std::string_view)> hasDescendant =
+            [&](const models::Bookmark& node, std::string_view needleId) -> bool {
+                if (node.id == needleId) return true;
+                if (node.children) {
+                    for (const auto& c : *node.children) {
+                        if (hasDescendant(c, needleId)) return true;
+                    }
+                }
+                return false;
+            };
         for (const auto& [fId, depth] : bookmarks.allFoldersIndented()) {
-            if (fId == target->id) continue;
+            if (hasDescendant(*target, fId)) continue;
             if (const auto f = bookmarks.find(fId)) {
                 const UINT cmd = kMoveToBase + static_cast<UINT>(moveTargets.size());
                 moveTargets.push_back(fId);
@@ -583,6 +607,14 @@ bool BookmarksBar::handleRightClick(HWND hwnd,
         } else if (cmd == kNewFolderInside && callbacks.onRequestNewFolder) {
             callbacks.onRequestNewFolder(target->id);
         } else if (cmd == kRemove) {
+            if (target->isFolder() && bookmarks.hasChildren(target->id)) {
+                const int ans = MessageBoxW(
+                    hwnd,
+                    L"Remove this folder and all bookmarks inside it?",
+                    L"Remove Folder",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (ans != IDYES) return true;
+            }
             bookmarks.remove(target->id);
         } else if (cmd >= kMoveToBase && cmd - kMoveToBase < moveTargets.size()) {
             bookmarks.move(target->id, moveTargets[cmd - kMoveToBase], SIZE_MAX);

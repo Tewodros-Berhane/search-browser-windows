@@ -99,6 +99,10 @@ void OmniboxController::setOnAsyncUpdated(std::function<void()> cb) {
     onAsyncUpdated_ = std::move(cb);
 }
 
+void OmniboxController::setUiDispatcher(std::function<void(std::function<void()>)> dispatch) {
+    uiDispatch_ = std::move(dispatch);
+}
+
 OmniboxController::FieldMode OmniboxController::mode() const noexcept {
     if (summoning_) return FieldMode::Switcher;
     if (launching_) return FieldMode::NewTab;
@@ -160,7 +164,12 @@ void OmniboxController::openThisTab(bool inlineEdit, std::string_view prefill) {
     if (!prefill.empty()) {
         typed_ = std::string(prefill);
     } else if (active && !active->url().empty()) {
-        typed_ = core::Address::editable(active->url());
+        if (auto p = core::Address::parseUrl(active->url()); p && !p->userinfo.empty()) {
+            p->userinfo.clear();
+            typed_ = core::Address::editable(core::Address::buildUrl(*p));
+        } else {
+            typed_ = core::Address::editable(active->url());
+        }
     } else if (active && active->internalPage()) {
         typed_ = active->internalPage()->url;
     } else {
@@ -256,8 +265,12 @@ bool OmniboxController::walk(int delta) {
         if (*picked_ + 1 >= n) picked_.reset();
         else *picked_ += 1;
     } else if (delta < 0) {
-        if (*picked_ == 0) picked_.reset();
-        else *picked_ -= 1;
+        if (*picked_ == 0) {
+            picked_.reset();
+            ending_.reset();
+        } else {
+            *picked_ -= 1;
+        }
     }
     return true;
 }
@@ -299,11 +312,6 @@ EscapeOutcome OmniboxController::stepEscape() {
             offers_.clear();
             ending_.reset();
             return EscapeOutcome::ClearedBlankTyped;
-        }
-        const Tab* active = tabs_.activeTab();
-        if (active && tabs_.tabs().size() > 1) {
-            tabs_.closeTab(active->id());
-            return EscapeOutcome::ClosedBlankTab;
         }
         return EscapeOutcome::None;
     }
@@ -355,9 +363,9 @@ std::vector<OmniboxOffer> OmniboxController::buildTabOffers(std::string_view que
     auto makeOffer = [](const Tab* t) {
         OmniboxOffer o;
         o.kind = OmniboxOffer::Kind::Open;
-        o.key = core::Address::pretty(t->url());
-        if (o.key.empty()) o.key = t->url();
-        o.title = t->label();
+        o.key = t->label();
+        o.title = core::Address::pretty(t->url());
+        if (o.title.empty()) o.title = t->url();
         o.url = t->url();
         o.isPinned = t->pinId().has_value();
         o.tabId = t->id();
@@ -437,6 +445,8 @@ void OmniboxController::buildSwitcherOffers() {
 }
 
 void OmniboxController::buildSiteChipOffers(bool allowAsyncSuggest) {
+    const Tab* active = tabs_.activeTab();
+    const bool activeIsPriv = active && active->isPrivate();
     const std::string query = core::Fuzzy::trimWhitespace(typed_);
     if (!query.empty()) {
         if (const auto u = core::EngineHelper::searchUrl(query, siteChip_->templateUrl)) {
@@ -449,7 +459,10 @@ void OmniboxController::buildSiteChipOffers(bool allowAsyncSuggest) {
         }
     }
 
-    if (history_) {
+    std::unordered_set<std::string> seenWords;
+    if (!query.empty()) seenWords.insert(core::Fuzzy::toLowerAscii(query));
+
+    if (history_ && !activeIsPriv) {
         std::vector<std::string> urlsNewest;
         const auto all = history_->everything();
         urlsNewest.reserve(all.size());
@@ -460,13 +473,14 @@ void OmniboxController::buildSiteChipOffers(bool allowAsyncSuggest) {
         const size_t maxPast = query.empty() ? 5 : 3;
         size_t added = 0;
         for (const auto& term : past) {
-            if (!qLow.empty() && core::Fuzzy::toLowerAscii(term).find(qLow) == std::string::npos) continue;
-            if (qLow == core::Fuzzy::toLowerAscii(term)) continue;
+            const std::string tLow = core::Fuzzy::toLowerAscii(term);
+            if (!qLow.empty() && !tLow.starts_with(qLow)) continue;
+            if (!seenWords.insert(tLow).second) continue;
             if (const auto u = core::EngineHelper::searchUrl(term, siteChip_->templateUrl)) {
                 OmniboxOffer o;
                 o.kind = OmniboxOffer::Kind::Searched;
                 o.key = term;
-                o.title = siteChip_->name;
+                o.title = "";
                 o.url = *u;
                 offers_.push_back(std::move(o));
                 if (++added >= maxPast) break;
@@ -476,13 +490,31 @@ void OmniboxController::buildSiteChipOffers(bool allowAsyncSuggest) {
 
     const std::string defaultTmpl = core::EngineHelper::rawTemplate(prefs_.engine(), prefs_.customEngine());
     const auto defaultBare = core::EngineHelper::bareHost(defaultTmpl);
-    if (allowAsyncSuggest && defaultBare && *defaultBare == core::Address::withoutWWW(siteChip_->host)) {
-        maybeAskEngineSuggest(query);
+    if (defaultBare && *defaultBare == core::Address::withoutWWW(siteChip_->host)) {
+        const std::string qLow = core::Fuzzy::toLowerAscii(query);
+        if (!engineWords_.empty() && !qLow.empty()) {
+            size_t suggAdded = 0;
+            for (const auto& w : engineWords_) {
+                const std::string wLow = core::Fuzzy::toLowerAscii(w);
+                if (!wLow.starts_with(qLow) || !seenWords.insert(wLow).second) continue;
+                if (const auto u = core::EngineHelper::searchUrl(w, siteChip_->templateUrl)) {
+                    OmniboxOffer o;
+                    o.kind = OmniboxOffer::Kind::Suggested;
+                    o.key = w;
+                    o.title = siteChip_->name;
+                    o.url = *u;
+                    offers_.push_back(std::move(o));
+                    if (++suggAdded >= core::EngineSuggest::maxResults) break;
+                }
+            }
+        }
+        if (allowAsyncSuggest) maybeAskEngineSuggest(query);
     }
 }
 
 void OmniboxController::buildEmptyNewTabOffers() {
-    if (!history_) return;
+    const Tab* active = tabs_.activeTab();
+    if (!history_ || (active && active->isPrivate())) return;
     std::unordered_set<std::string> openKeys;
     for (const auto& t : tabs_.tabs()) {
         if (t && core::History::isWeb(t->url())) {
@@ -651,7 +683,14 @@ void OmniboxController::buildPlaceOffers(bool allowAsyncSuggest) {
 
     // 5. Optional returnTakesTop when no completion and top is place
     const bool topIsCmd = !offers_.empty() && offers_[0].isCommand();
-    if (!deleting_ && !topIsCmd && !histSugs.empty()) {
+    const bool pickedOpenTab = (picked_ == 0 && pickedByTyping_ && !offers_.empty() && offers_[0].kind == OmniboxOffer::Kind::Open);
+    if (pickedOpenTab && !deleting_) {
+        const std::string prettyTab = core::Address::pretty(offers_[0].url);
+        const std::string tLowComp = core::Fuzzy::toLowerAscii(core::Fuzzy::trimWhitespace(typed_));
+        if (!tLowComp.empty() && core::Fuzzy::toLowerAscii(prettyTab).starts_with(tLowComp) && prettyTab.size() > tLowComp.size()) {
+            ending_ = prettyTab.substr(tLowComp.size());
+        }
+    } else if (!deleting_ && !topIsCmd && !histSugs.empty()) {
         ending_ = core::History::completion(typed_, histSugs);
     }
 
@@ -664,8 +703,12 @@ void OmniboxController::buildPlaceOffers(bool allowAsyncSuggest) {
     const std::string tLow = core::Fuzzy::toLowerAscii(core::Fuzzy::trimWhitespace(typed_));
     if (!engineWords_.empty() && !tLow.empty() && !asUrl && !kwHit) {
         const std::string tmpl = core::EngineHelper::rawTemplate(prefs_.engine(), prefs_.customEngine());
+        std::unordered_set<std::string> seen;
+        seen.insert(tLow);
+        size_t added = 0;
         for (const auto& w : engineWords_) {
-            if (core::Fuzzy::toLowerAscii(w).starts_with(tLow)) {
+            const std::string wLow = core::Fuzzy::toLowerAscii(w);
+            if (wLow.starts_with(tLow) && seen.insert(wLow).second) {
                 if (const auto u = core::EngineHelper::searchUrl(w, tmpl)) {
                     OmniboxOffer o;
                     o.kind = OmniboxOffer::Kind::Suggested;
@@ -673,6 +716,7 @@ void OmniboxController::buildPlaceOffers(bool allowAsyncSuggest) {
                     o.title = std::string(core::EngineHelper::title(prefs_.engine()));
                     o.url = *u;
                     offers_.push_back(std::move(o));
+                    if (++added >= core::EngineSuggest::maxResults) break;
                 }
             }
         }
@@ -693,11 +737,32 @@ void OmniboxController::applyReadAsSearches() {
             o.title = std::string(core::EngineHelper::title(prefs_.engine()));
             continue;
         }
+        bool matchedSite = false;
         for (const auto& kw : prefs_.keywords()) {
             if (const auto w = core::SiteSearch::wordsInSearchedUrl(o.url, kw.templateUrl)) {
                 o.kind = OmniboxOffer::Kind::Searched;
                 o.key = *w;
                 o.title = core::KeywordMatcher::bareName(kw);
+                matchedSite = true;
+                break;
+            }
+        }
+        if (matchedSite) continue;
+        for (const auto& bi : core::SiteSearch::builtIn()) {
+            if (const auto w = core::SiteSearch::wordsInSearchedUrl(o.url, bi.templateUrl)) {
+                o.kind = OmniboxOffer::Kind::Searched;
+                o.key = *w;
+                o.title = bi.name;
+                matchedSite = true;
+                break;
+            }
+        }
+        if (matchedSite || !siteSearch_) continue;
+        for (const auto& lr : siteSearch_->learned()) {
+            if (const auto w = core::SiteSearch::wordsInSearchedUrl(o.url, lr.templateUrl)) {
+                o.kind = OmniboxOffer::Kind::Searched;
+                o.key = *w;
+                o.title = lr.name;
                 break;
             }
         }
@@ -712,17 +777,26 @@ void OmniboxController::maybeAskEngineSuggest(std::string_view query) {
     if (suggTmpl.empty()) return;
 
     auto life = alive_;
-    const std::string askedCopy(query);
-    lastSuggestRound_ = suggester_->ask(
-        askedCopy,
+    const std::string askedCopy = core::Fuzzy::toLowerAscii(core::Fuzzy::trimWhitespace(query));
+    const uint64_t reqRound = suggester_->ask(
+        std::string(query),
         suggTmpl,
         [this, life, askedCopy](uint64_t r, std::vector<std::string> words) {
-            if (!*life || r != lastSuggestRound_ || askedCopy != typed_) return;
-            if (picked_ && !pickedByTyping_) return;
-            engineWords_ = std::move(words);
-            rebuildOffers(false);
-            if (onAsyncUpdated_) onAsyncUpdated_();
+            auto applyOnUi = [this, life, r, askedCopy, words = std::move(words)]() mutable {
+                if (!*life || r != lastSuggestRound_) return;
+                if (core::Fuzzy::toLowerAscii(core::Fuzzy::trimWhitespace(typed_)) != askedCopy) return;
+                if (picked_ && !pickedByTyping_) return;
+                engineWords_ = std::move(words);
+                rebuildOffers(false);
+                if (onAsyncUpdated_) onAsyncUpdated_();
+            };
+            if (uiDispatch_) {
+                uiDispatch_(std::move(applyOnUi));
+            } else {
+                applyOnUi();
+            }
         });
+    lastSuggestRound_ = reqRound;
 }
 
 std::optional<std::string> OmniboxController::destinationForTyped(std::string_view raw, bool useShiftEngine) const {
@@ -749,8 +823,9 @@ SubmitAction OmniboxController::submit(bool aside, bool front, bool useShiftEngi
     SubmitAction act;
     act.aside = aside;
     act.front = front;
+    const bool shiftEng = useShiftEngine && prefs_.shiftEngine().has_value();
 
-    if (!useShiftEngine) {
+    if (!shiftEng) {
         if (picked_ && *picked_ < offers_.size()) {
             const auto& chosen = offers_[*picked_];
             if (chosen.kind == OmniboxOffer::Kind::Open && chosen.tabId != 0) {
@@ -779,13 +854,13 @@ SubmitAction OmniboxController::submit(bool aside, bool front, bool useShiftEngi
     }
 
     std::optional<std::string> resolvedUrl;
-    if (!useShiftEngine && picked_ && *picked_ < offers_.size() && !offers_[*picked_].url.empty()) {
+    if (!shiftEng && picked_ && *picked_ < offers_.size() && !offers_[*picked_].url.empty()) {
         resolvedUrl = offers_[*picked_].url;
-    } else if (!useShiftEngine && ending_) {
+    } else if (!shiftEng && ending_) {
         resolvedUrl = core::Address::url(typed_ + *ending_);
     }
     if (!resolvedUrl) {
-        resolvedUrl = destinationForTyped(typed_, useShiftEngine);
+        resolvedUrl = destinationForTyped(typed_, shiftEng);
     }
 
     if (!resolvedUrl) {

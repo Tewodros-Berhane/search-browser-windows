@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <regex>
@@ -94,9 +95,10 @@ std::string windowsAmazonDomain() {
         for (int i = 0; iso[i]; ++i) {
             code.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(iso[i]))));
         }
-        if (code == "GB" || code == "UK") return "amazon.co.uk";
-        if (code == "DE") return "amazon.de";
+        if (code == "GB" || code == "UK" || code == "IE") return "amazon.co.uk";
+        if (code == "DE" || code == "AT") return "amazon.de";
         if (code == "FR") return "amazon.fr";
+        if (code == "BE") return "amazon.com.be";
         if (code == "JP") return "amazon.co.jp";
         if (code == "CA") return "amazon.ca";
         if (code == "IT") return "amazon.it";
@@ -110,11 +112,11 @@ std::string windowsAmazonDomain() {
     return "amazon.com";
 }
 
-std::string urlDecodePlus(std::string_view raw) {
+std::string urlDecodeImpl(std::string_view raw, bool plusAsSpace) {
     std::string out;
     out.reserve(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '+') {
+        if (plusAsSpace && raw[i] == '+') {
             out.push_back(' ');
         } else if (raw[i] == '%' && i + 2 < raw.size()) {
             auto hexVal = [](char h) -> int {
@@ -137,6 +139,9 @@ std::string urlDecodePlus(std::string_view raw) {
     }
     return out;
 }
+
+std::string urlDecodePlus(std::string_view raw) { return urlDecodeImpl(raw, true); }
+std::string urlDecodePercent(std::string_view raw) { return urlDecodeImpl(raw, false); }
 
 std::string stripHtmlTags(std::string_view s) {
     std::string out;
@@ -162,9 +167,12 @@ std::optional<std::string> extractXmlAttr(std::string_view tag, std::string_view
     while (pos < lower.size()) {
         const size_t found = lower.find(attrLower, pos);
         if (found == std::string::npos) return std::nullopt;
-        if (found > 0 && std::isalnum(static_cast<unsigned char>(lower[found - 1]))) {
-            pos = found + 1;
-            continue;
+        if (found > 0) {
+            const unsigned char prev = static_cast<unsigned char>(lower[found - 1]);
+            if (std::isalnum(prev) || prev == '-' || prev == '_' || prev == ':') {
+                pos = found + 1;
+                continue;
+            }
         }
         size_t cur = found + attrLower.size();
         while (cur < lower.size() && std::isspace(static_cast<unsigned char>(lower[cur]))) ++cur;
@@ -269,9 +277,13 @@ std::string EngineHelper::written(std::string_view tmpl) {
 }
 
 std::optional<std::string> EngineHelper::host(std::string_view tmpl) {
-    if (tmpl.find("%s") == std::string_view::npos) return std::nullopt;
-    const auto a = Address::parseUrl(replaceAllCopy(std::string(tmpl), "%s", "a"));
-    const auto b = Address::parseUrl(replaceAllCopy(std::string(tmpl), "%s", "b"));
+    const std::string clean = Fuzzy::trimWhitespace(tmpl);
+    if (clean.find("%s") == std::string_view::npos) return std::nullopt;
+    for (unsigned char ch : clean) {
+        if (ch <= 0x20 || ch == 0x7F) return std::nullopt;
+    }
+    const auto a = Address::parseUrl(replaceAllCopy(clean, "%s", "a"));
+    const auto b = Address::parseUrl(replaceAllCopy(clean, "%s", "b"));
     if (!a || !b) return std::nullopt;
     if ((a->scheme != "http" && a->scheme != "https") || a->host.empty() || a->host != b->host) {
         return std::nullopt;
@@ -307,9 +319,13 @@ std::string EngineHelper::percentEncodeRFC3986(std::string_view raw) {
 
 std::optional<std::string> EngineHelper::searchUrl(std::string_view text, std::string_view tmpl) {
     const std::string trimmed = Fuzzy::trimWhitespace(text);
-    if (trimmed.empty() || tmpl.find("%s") == std::string_view::npos) return std::nullopt;
+    const std::string cleanTmpl = Fuzzy::trimWhitespace(tmpl);
+    if (trimmed.empty() || cleanTmpl.find("%s") == std::string_view::npos) return std::nullopt;
+    for (unsigned char ch : cleanTmpl) {
+        if (ch <= 0x20 || ch == 0x7F) return std::nullopt;
+    }
     static constexpr std::string_view kSentinel = "SEARCHWORDSGOHERE";
-    const std::string withSentinel = replaceAllCopy(std::string(tmpl), "%s", kSentinel);
+    const std::string withSentinel = replaceAllCopy(cleanTmpl, "%s", kSentinel);
     const auto parsed = Address::parseUrl(withSentinel);
     if (!parsed || parsed->host.empty()) return std::nullopt;
     const std::string escaped = percentEncodeRFC3986(trimmed);
@@ -417,7 +433,8 @@ SiteSearch::SiteSearch(std::filesystem::path storageFile)
     if (!storageFile_.empty()) load();
 }
 
-const std::vector<SearchSite>& SiteSearch::learned() const {
+std::vector<SearchSite> SiteSearch::learned() const {
+    std::scoped_lock lock(mutex_);
     return learned_;
 }
 
@@ -425,6 +442,19 @@ std::optional<OpenSearchDescriptor> SiteSearch::parseOpenSearchXml(std::string_v
     if (xmlUtf8.empty() || xmlUtf8.size() > maxOpenSearchBytes) return std::nullopt;
     std::string shortName;
     std::string chosenTemplate;
+
+    auto localTagName = [](std::string_view tagLowerStr) -> std::string_view {
+        size_t endName = 0;
+        while (endName < tagLowerStr.size() && !std::isspace(static_cast<unsigned char>(tagLowerStr[endName])) &&
+               tagLowerStr[endName] != '/' && tagLowerStr[endName] != '>') {
+            ++endName;
+        }
+        std::string_view name = tagLowerStr.substr(0, endName);
+        if (const size_t colon = name.rfind(':'); colon != std::string_view::npos) {
+            name = name.substr(colon + 1);
+        }
+        return name;
+    };
 
     size_t pos = 0;
     while (pos < xmlUtf8.size()) {
@@ -434,15 +464,31 @@ std::optional<OpenSearchDescriptor> SiteSearch::parseOpenSearchXml(std::string_v
         if (close == std::string_view::npos) break;
         const std::string_view tag = xmlUtf8.substr(open + 1, close - open - 1);
         const std::string tagLower = Fuzzy::toLowerAscii(Fuzzy::trimWhitespace(tag));
+        const std::string_view localName = localTagName(tagLower);
 
-        if (tagLower.starts_with("shortname") &&
-            (tagLower.size() == 9 || std::isspace(static_cast<unsigned char>(tagLower[9])))) {
-            const size_t endTag = Fuzzy::toLowerAscii(xmlUtf8.substr(close + 1)).find("</shortname>");
+        if (!tagLower.starts_with("/") && localName == "shortname") {
+            const std::string restLower = Fuzzy::toLowerAscii(xmlUtf8.substr(close + 1));
+            size_t endTag = std::string::npos;
+            size_t scan = 0;
+            while (scan < restLower.size()) {
+                const size_t lt = restLower.find("</", scan);
+                if (lt == std::string::npos) break;
+                const size_t gt = restLower.find('>', lt + 2);
+                if (gt == std::string::npos) break;
+                const std::string closeTokStr = Fuzzy::trimWhitespace(std::string_view(restLower).substr(lt + 2, gt - lt - 2));
+                const std::string_view closeTok = closeTokStr;
+                const size_t colon = closeTok.rfind(':');
+                const std::string_view closeLocal = (colon == std::string_view::npos) ? closeTok : closeTok.substr(colon + 1);
+                if (closeLocal == "shortname") {
+                    endTag = lt;
+                    break;
+                }
+                scan = gt + 1;
+            }
             if (endTag != std::string::npos) {
                 shortName = stripHtmlTags(xmlUtf8.substr(close + 1, endTag));
             }
-        } else if (chosenTemplate.empty() && tagLower.starts_with("url") &&
-                   (tagLower.size() == 3 || std::isspace(static_cast<unsigned char>(tagLower[3])))) {
+        } else if (chosenTemplate.empty() && !tagLower.starts_with("/") && localName == "url") {
             const auto typeAttr = extractXmlAttr(tag, "type");
             const auto methodAttr = extractXmlAttr(tag, "method");
             const auto tmplAttr = extractXmlAttr(tag, "template");
@@ -565,10 +611,18 @@ std::optional<SearchSite> SiteSearch::match(
     for (const auto& bi : builtIn()) testPool(bi);
     for (const auto& kw : keywords) {
         if (!KeywordMatcher::accepts(kw.templateUrl)) continue;
-        SearchSite kwSite{KeywordMatcher::bareName(kw),
+        const std::string cleanKw = Fuzzy::trimWhitespace(kw.keyword);
+        if (cleanKw.empty()) continue;
+        std::string bare = KeywordMatcher::bareName(kw);
+        const size_t dot = bare.find('.');
+        std::string label = (dot == std::string::npos) ? bare : bare.substr(0, dot);
+        if (!label.empty()) {
+            label[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(label[0])));
+        }
+        SearchSite kwSite{label.empty() ? bare : label,
                           EngineHelper::bareHost(kw.templateUrl).value_or(kw.templateUrl),
                           kw.templateUrl,
-                          {kw.keyword},
+                          {cleanKw},
                           true};
         testPool(kwSite);
     }
@@ -580,7 +634,7 @@ std::optional<SearchSite> SiteSearch::match(
             if (hLower.starts_with(word)) {
                 const size_t dot = hLower.find('.');
                 const std::string_view firstLabel = (dot == std::string::npos) ? hLower : std::string_view(hLower).substr(0, dot);
-                matches.push_back(Found{l, l.host.size(), word == firstLabel, false});
+                matches.push_back(Found{l, l.host.size(), word == firstLabel || word == hLower, false});
             }
         }
     }
@@ -647,12 +701,17 @@ std::optional<std::string> SiteSearch::wordsInSearchedUrl(std::string_view url, 
     static constexpr std::string_view kMarker = "SEARCHWORDS";
     const auto shape = Address::parseUrl(replaceAllCopy(std::string(siteTemplate), "%s", kMarker));
     const auto u = Address::parseUrl(url);
-    if (!shape || !u) return std::nullopt;
+    if (!shape || !u || shape->host.empty() || u->host.empty()) return std::nullopt;
     if (Address::withoutWWW(shape->host) != Address::withoutWWW(u->host)) return std::nullopt;
 
     const std::string shapePort = (shape->port == defaultPortForScheme(shape->scheme)) ? "" : shape->port;
     const std::string uPort = (u->port == defaultPortForScheme(u->scheme)) ? "" : u->port;
     if (shapePort != uPort) return std::nullopt;
+
+    auto normPath = [](std::string_view p) {
+        while (p.size() > 1 && p.back() == '/') p.remove_suffix(1);
+        return p.empty() ? std::string_view("/") : p;
+    };
 
     std::string extracted;
     bool matched = false;
@@ -674,7 +733,7 @@ std::optional<std::string> SiteSearch::wordsInSearchedUrl(std::string_view url, 
             if (amp == std::string_view::npos) break;
             pos = amp + 1;
         }
-        if (targetKey.empty() || u->path != shape->path) return std::nullopt;
+        if (targetKey.empty() || normPath(u->path) != normPath(shape->path)) return std::nullopt;
 
         pos = 0;
         while (pos <= u->query->size()) {
@@ -691,11 +750,14 @@ std::optional<std::string> SiteSearch::wordsInSearchedUrl(std::string_view url, 
             if (amp == std::string_view::npos) break;
             pos = amp + 1;
         }
-    } else if (const size_t markerPos = shape->path.find(kMarker); markerPos != std::string::npos) {
-        const std::string_view prefix = std::string_view(shape->path).substr(0, markerPos);
+    } else if (shape->path.ends_with(kMarker)) {
+        const std::string_view prefix = std::string_view(shape->path).substr(0, shape->path.size() - kMarker.size());
         if (u->path.starts_with(prefix)) {
-            extracted = urlDecodePlus(std::string_view(u->path).substr(prefix.size()));
-            matched = true;
+            const std::string_view rest = std::string_view(u->path).substr(prefix.size());
+            if (!rest.empty() && rest.find('/') == std::string_view::npos) {
+                extracted = urlDecodePercent(rest);
+                matched = true;
+            }
         }
     }
     if (!matched) return std::nullopt;
@@ -723,12 +785,14 @@ void SiteSearch::load() {
         for (const auto& item : j) {
             if (!item.is_object()) continue;
             SearchSite s;
-            s.name = item.value("name", "");
-            s.host = item.value("host", "");
-            s.templateUrl = item.value("template", "");
+            s.host = Fuzzy::toLowerAscii(Fuzzy::trimWhitespace(item.value("host", "")));
+            s.name = s.host;
+            s.templateUrl = Fuzzy::trimWhitespace(item.value("template", ""));
             s.builtIn = false;
-            if (!s.host.empty() && KeywordMatcher::accepts(s.templateUrl)) {
+            const std::string hostUrl = s.host.empty() ? std::string{} : ("https://" + s.host + "/");
+            if (!s.host.empty() && KeywordMatcher::accepts(s.templateUrl) && Address::sameSite(hostUrl, s.templateUrl)) {
                 learned_.push_back(std::move(s));
+                if (learned_.size() >= maxLearned) break;
             }
         }
     } catch (...) {
@@ -852,6 +916,16 @@ uint64_t EngineSuggester::ask(std::string query,
         return r;
     }
 
+    const auto reqParsed = Address::parseUrl(*reqUrlOpt);
+    if (!reqParsed || reqParsed->host.empty()) {
+        return r;
+    }
+    const bool isLoopback = (reqParsed->host == "localhost" || reqParsed->host == "127.0.0.1" || reqParsed->host == "[::1]");
+    const bool allowedScheme = (reqParsed->scheme == "https") || (reqParsed->scheme == "http" && isLoopback);
+    if (!allowedScheme) {
+        return r;
+    }
+
     std::thread([st = state_, r, query = std::move(query), reqUrl = *reqUrlOpt,
                  cb = std::move(onResult), skipDebounce]() {
         if (!skipDebounce) {
@@ -870,15 +944,22 @@ uint64_t EngineSuggester::ask(std::string query,
             return w;
         };
 
+        INTERNET_PORT port = (parsed->scheme == "https" ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
+        if (!parsed->port.empty()) {
+            unsigned int pVal = 0;
+            const auto [ptr, ec] = std::from_chars(parsed->port.data(), parsed->port.data() + parsed->port.size(), pVal);
+            if (ec != std::errc{} || ptr != parsed->port.data() + parsed->port.size() || pVal == 0 || pVal > 65535) {
+                return;
+            }
+            port = static_cast<INTERNET_PORT>(pVal);
+        }
+
         HINTERNET hSession = WinHttpOpen(L"Search/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) return;
         WinHttpSetTimeouts(hSession, EngineSuggest::timeoutMs, EngineSuggest::timeoutMs,
                            EngineSuggest::timeoutMs, EngineSuggest::timeoutMs);
 
-        const INTERNET_PORT port = parsed->port.empty()
-            ? (parsed->scheme == "https" ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT)
-            : static_cast<INTERNET_PORT>(std::stoi(parsed->port));
         const std::wstring wHost = toWide(parsed->host);
         std::string pathAndQuery = parsed->path.empty() ? "/" : parsed->path;
         if (parsed->query) pathAndQuery += "?" + *parsed->query;
@@ -886,6 +967,7 @@ uint64_t EngineSuggester::ask(std::string query,
 
         HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), port, 0);
         std::vector<std::string> results;
+        bool ok200 = false;
         if (hConnect && st->activeRound.load() == r) {
             const DWORD flags = (parsed->scheme == "https" ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_REFRESH;
             HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", wPath.c_str(), nullptr,
@@ -915,6 +997,7 @@ uint64_t EngineSuggester::ask(std::string query,
                         }
                         if (st->activeRound.load() == r) {
                             results = EngineSuggest::parse(body, query);
+                            ok200 = true;
                         }
                     }
                 }
@@ -924,7 +1007,7 @@ uint64_t EngineSuggester::ask(std::string query,
         }
         WinHttpCloseHandle(hSession);
 
-        if (st->activeRound.load() == r && cb) {
+        if (ok200 && st->activeRound.load() == r && cb) {
             cb(r, std::move(results));
         }
     }).detach();

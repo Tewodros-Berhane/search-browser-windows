@@ -117,6 +117,7 @@ private:
     std::unordered_map<std::string, HistoryPageText> pageTexts_;
     double epochUnix_ = currentUnixSeconds();
     std::unordered_map<std::string, double> prefixWeights_;
+    std::unordered_map<std::string, double> visitContrib_;
     bool owed_ = false;
     bool stopping_ = false;
     uint64_t saveGeneration_ = 0;

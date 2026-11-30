@@ -3,35 +3,24 @@
 #include "core/Address.hpp"
 #include "core/DesignTokens.hpp"
 #include "core/Fuzzy.hpp"
+#include "ui/TextFieldKit.hpp"
 
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <cwctype>
 
 namespace search::ui {
 
 namespace {
 
-std::wstring utf8ToWide(std::string_view u8) {
-    if (u8.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), w.data(), n);
-    return w;
-}
-
-std::string wideToUtf8(std::wstring_view w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
+using textkit::copyWideToClipboard;
+using textkit::nextWordPos;
+using textkit::prevWordPos;
+using textkit::readClipboardWide;
+using textkit::utf8ToWide;
+using textkit::wideToUtf8;
 
 D2D1_COLOR_F toD2D(const design::RGBA& c) noexcept {
     return D2D1::ColorF(c.r, c.g, c.b, c.a);
@@ -39,36 +28,6 @@ D2D1_COLOR_F toD2D(const design::RGBA& c) noexcept {
 
 bool pointInRect(float x, float y, const D2D1_RECT_F& r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-}
-
-void copyWideToClipboard(HWND hwnd, std::wstring_view w) {
-    if (!hwnd || !OpenClipboard(hwnd)) return;
-    EmptyClipboard();
-    const SIZE_T bytes = (w.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-        if (void* ptr = GlobalLock(mem)) {
-            std::memcpy(ptr, w.data(), w.size() * sizeof(wchar_t));
-            static_cast<wchar_t*>(ptr)[w.size()] = L'\0';
-            GlobalUnlock(mem);
-            SetClipboardData(CF_UNICODETEXT, mem);
-        } else {
-            GlobalFree(mem);
-        }
-    }
-    CloseClipboard();
-}
-
-std::wstring readClipboardWide(HWND hwnd) {
-    if (!hwnd || !OpenClipboard(hwnd)) return {};
-    std::wstring res;
-    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-        if (const auto* ptr = static_cast<const wchar_t*>(GlobalLock(h))) {
-            res = ptr;
-            GlobalUnlock(h);
-        }
-    }
-    CloseClipboard();
-    return res;
 }
 
 std::optional<std::string> clipboardHttpUrlUtf8(HWND hwnd) {
@@ -80,26 +39,6 @@ std::optional<std::string> clipboardHttpUrlUtf8(HWND hwnd) {
         return *u;
     }
     return std::nullopt;
-}
-
-bool isWordBoundaryChar(wchar_t c) noexcept {
-    return !std::iswalnum(c) && c != L'_';
-}
-
-size_t prevWordPos(const std::wstring& s, size_t pos) noexcept {
-    if (pos == 0) return 0;
-    size_t i = pos;
-    while (i > 0 && isWordBoundaryChar(s[i - 1])) --i;
-    while (i > 0 && !isWordBoundaryChar(s[i - 1])) --i;
-    return i;
-}
-
-size_t nextWordPos(const std::wstring& s, size_t pos) noexcept {
-    const size_t n = s.size();
-    size_t i = pos;
-    while (i < n && !isWordBoundaryChar(s[i])) ++i;
-    while (i < n && isWordBoundaryChar(s[i])) ++i;
-    return i;
 }
 
 } // namespace
@@ -242,32 +181,11 @@ void OmniboxOverlay::selectAll(const engine::OmniboxController& ctrl) {
 }
 
 size_t OmniboxOverlay::hitTestTextPos(float xDip, const std::wstring& text) const {
-    if (!cachedDwrite_ || !textFmt_ || text.empty()) return 0;
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(cachedDwrite_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), textFmt_.Get(),
-                                               10000.0f, 40.0f, &layout)) || !layout) {
-        return text.size();
-    }
-    BOOL isTrailing = FALSE;
-    BOOL isInside = FALSE;
-    DWRITE_HIT_TEST_METRICS htm{};
-    const float localX = std::max(0.0f, xDip - lastLayout_.editRect.left + scrollX_);
-    layout->HitTestPoint(localX, 10.0f, &isTrailing, &isInside, &htm);
-    return std::min(text.size(), static_cast<size_t>(htm.textPosition + (isTrailing ? 1u : 0u)));
+    return textkit::hitTestTextPos(cachedDwrite_, textFmt_.Get(), text, lastLayout_.editRect, scrollX_, xDip);
 }
 
 float OmniboxOverlay::xForTextPos(size_t pos, const std::wstring& text) const {
-    if (!cachedDwrite_ || !textFmt_ || text.empty() || pos == 0) return 0.0f;
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(cachedDwrite_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), textFmt_.Get(),
-                                               10000.0f, 40.0f, &layout)) || !layout) {
-        return static_cast<float>(pos) * (fontSize_ * 0.45f);
-    }
-    float px = 0.0f, py = 0.0f;
-    DWRITE_HIT_TEST_METRICS htm{};
-    const UINT32 clamped = static_cast<UINT32>(std::min(pos, text.size()));
-    layout->HitTestTextPosition(clamped, FALSE, &px, &py, &htm);
-    return px;
+    return textkit::xForTextPos(cachedDwrite_, textFmt_.Get(), text, pos, fontSize_);
 }
 
 void OmniboxOverlay::updateScrollToCaret(const std::wstring& fullText) {
@@ -457,11 +375,28 @@ void OmniboxOverlay::render(ID2D1DeviceContext* ctx,
     if (ctrl.siteChip()) {
         brush->SetColor(toD2D(wash));
         ctx->FillRoundedRectangle(D2D1::RoundedRect(lastLayout_.chipRect, chipRadius, chipRadius), brush.Get());
+        const float cyChip = (lastLayout_.chipRect.top + lastLayout_.chipRect.bottom) * 0.5f;
+        const D2D1_RECT_F chipIc = D2D1::RectF(
+            lastLayout_.chipRect.left + 6.0f, cyChip - iconSize * 0.5f,
+            lastLayout_.chipRect.left + 6.0f + iconSize, cyChip + iconSize * 0.5f);
+        ID2D1Bitmap* chipFav = nullptr;
+        if (favicons && !ctrl.siteChip()->host.empty()) {
+            const std::string hostUrl = "https://" + ctrl.siteChip()->host + "/";
+            if (const auto dec = favicons->cachedIcon(hostUrl, isDark, false)) {
+                chipFav = bitmapForIcon(ctx, *dec, hostUrl + (isDark ? "#d" : "#l"));
+            }
+        }
+        if (chipFav) {
+            ctx->DrawBitmap(chipFav, chipIc);
+        } else {
+            brush->SetColor(toD2D(ink.withAlpha(0.08f)));
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(chipIc, 3.0f, 3.0f), brush.Get());
+        }
         if (fmt13) {
             const std::wstring nameW = utf8ToWide(ctrl.siteChip()->name);
             brush->SetColor(toD2D(ink));
             ctx->DrawText(nameW.c_str(), static_cast<UINT32>(nameW.size()), fmt13.Get(),
-                          D2D1::RectF(lastLayout_.chipRect.left + 8.0f, lastLayout_.chipRect.top,
+                          D2D1::RectF(chipIc.right + 5.0f, lastLayout_.chipRect.top,
                                       lastLayout_.chipRect.right - 8.0f, lastLayout_.chipRect.bottom),
                           brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -480,7 +415,11 @@ void OmniboxOverlay::render(ID2D1DeviceContext* ctx,
                           lastLayout_.editRect, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     } else if (textFmt_) {
-        updateScrollToCaret(editW_);
+        if (selStart() == 0 && selEnd() == editW_.size()) {
+            scrollX_ = 0.0f;
+        } else {
+            updateScrollToCaret(editW_);
+        }
 
         // Highlight manual selection OR inline completion tail (`Palette.ink.opacity(0.12)`)
         size_t hlStart = 0, hlEnd = 0;
@@ -586,8 +525,19 @@ void OmniboxOverlay::render(ID2D1DeviceContext* ctx,
             const float cy = (lastLayout_.siteOfferRect.top + lastLayout_.siteOfferRect.bottom) * 0.5f;
             const D2D1_RECT_F ic = D2D1::RectF(lastLayout_.siteOfferRect.left + 12.0f, cy - iconSize * 0.5f,
                                                lastLayout_.siteOfferRect.left + 12.0f + iconSize, cy + iconSize * 0.5f);
-            brush->SetColor(toD2D(ink.withAlpha(0.06f)));
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(ic, 3.0f, 3.0f), brush.Get());
+            ID2D1Bitmap* siteFav = nullptr;
+            if (favicons && !ctrl.siteOffer()->host.empty()) {
+                const std::string hostUrl = "https://" + ctrl.siteOffer()->host + "/";
+                if (const auto dec = favicons->cachedIcon(hostUrl, isDark, false)) {
+                    siteFav = bitmapForIcon(ctx, *dec, hostUrl + (isDark ? "#d" : "#l"));
+                }
+            }
+            if (siteFav) {
+                ctx->DrawBitmap(siteFav, ic);
+            } else {
+                brush->SetColor(toD2D(ink.withAlpha(0.06f)));
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(ic, 3.0f, 3.0f), brush.Get());
+            }
             if (fmt13) {
                 const std::wstring msg = L"Search " + utf8ToWide(ctrl.siteOffer()->name);
                 brush->SetColor(toD2D(ink));
@@ -705,7 +655,6 @@ bool OmniboxOverlay::handleKeyDown(HWND hwnd,
 
     if (vk == VK_TAB) {
         if (ctrl.typed().empty() && callbacks.onFocusHomeTiles) {
-            focused_ = false;
             callbacks.onFocusHomeTiles();
             return true;
         }
@@ -789,6 +738,7 @@ bool OmniboxOverlay::handleKeyDown(HWND hwnd,
     }
 
     if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END) {
+        ctrl.stopCompleting();
         caretPhase_ = 0.0;
         caretVisible_ = true;
         // Clear completion tail before moving caret inside editW_
@@ -923,6 +873,7 @@ bool OmniboxOverlay::onLeftDown(float xDip,
             caretPos_ = editW_.size();
             mouseSelecting_ = false;
         } else if (pointInRect(xDip, yDip, lastLayout_.editRect)) {
+            ctrl.stopCompleting();
             const size_t pos = hitTestTextPos(xDip, editW_);
             caretPos_ = pos;
             selAnchor_ = pos;

@@ -4,6 +4,7 @@
 #include "core/HomeTheme.hpp"
 #include "core/Preferences.hpp"
 #include "engine/FaviconStore.hpp"
+#include "ui/TextFieldKit.hpp"
 
 #include <d2d1_1.h>
 #include <dwrite.h>
@@ -99,7 +100,7 @@ public:
                        bool isDark);
 
     bool onMouseMove(float xDip, float yDip, core::Bookmarks& bookmarks, const Callbacks& cb);
-    bool onMouseDown(float xDip, float yDip, bool rightButton);
+    bool onMouseDown(float xDip, float yDip, bool rightButton, bool doubleClick = false);
     bool onMouseUp(HWND hwnd,
                    float xDip,
                    float yDip,
@@ -117,13 +118,27 @@ public:
                           bool isPrivate,
                           const Callbacks& cb);
 
+    bool tick(double dtSeconds, bool reducedMotion) noexcept;
+    bool needsTick() const noexcept;
+    bool handleKeyDown(HWND hwnd,
+                       UINT vk,
+                       bool ctrlHeld,
+                       bool shiftHeld,
+                       bool altHeld,
+                       core::Bookmarks& bookmarks,
+                       bool isPrivate,
+                       const Callbacks& cb);
     bool handleKeyDown(UINT vk,
                        bool ctrlHeld,
                        bool altHeld,
                        core::Bookmarks& bookmarks,
                        bool isPrivate,
-                       const Callbacks& cb);
+                       const Callbacks& cb) {
+        return handleKeyDown(nullptr, vk, ctrlHeld, false, altHeld, bookmarks, isPrivate, cb);
+    }
     bool handleChar(wchar_t ch);
+    bool wantsHandCursor(float xDip, float yDip) const noexcept;
+    bool wantsIBeamCursor(float xDip, float yDip) const noexcept;
 
     bool focusFirstTile();
     void clearFocus() noexcept { focusedChipIndex_.reset(); }
@@ -147,6 +162,7 @@ private:
     HomeLayout lastLayout_;
     int hoveredChipIndex_ = -1;
     bool hoveredRemove_ = false;
+    int hoveredEditorBtn_ = -1;
     std::optional<int> focusedChipIndex_;
 
     bool mouseDownOnTile_ = false;
@@ -157,7 +173,13 @@ private:
     std::string draggingTileId_;
     D2D1_RECT_F lastStageDip_{};
 
+    InlineTextField& activeEditorField() noexcept { return editor_.activeField == 0 ? nameField_ : addressField_; }
+    const InlineTextField& activeEditorField() const noexcept { return editor_.activeField == 0 ? nameField_ : addressField_; }
+    void syncEditorStrings();
+
     HomeTileEditorState editor_;
+    InlineTextField nameField_;
+    InlineTextField addressField_;
 
     ID2D1DeviceContext* cachedCtx_ = nullptr;
     std::string cachedBgImagePath_;

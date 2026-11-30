@@ -76,7 +76,7 @@ public:
     explicit SiteSearch(std::filesystem::path storageFile = {});
 
     static const std::vector<SearchSite>& builtIn();
-    const std::vector<SearchSite>& learned() const;
+    std::vector<SearchSite> learned() const;
 
     static std::optional<OpenSearchDescriptor> parseOpenSearchXml(std::string_view xmlUtf8);
 

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -44,7 +45,7 @@ public:
     static constexpr size_t maxCacheBytes = 16 * 1024 * 1024;
     static constexpr double freshnessTtlSeconds = 7.0 * 86400.0;
     static constexpr size_t minFetchBytes = 61;
-    static constexpr size_t maxFetchBytes = 2 * 1024 * 1024;
+    static constexpr size_t maxFetchBytes = 2000000;
     static constexpr size_t maxSvgBytes = 256 * 1024;
     static constexpr int iconPixels = 64;
 
@@ -100,15 +101,28 @@ private:
     void saveIndex(bool now = false);
     void loadIndex();
 
-    std::filesystem::path iconsDir_;
-    mutable std::mutex mutex_;
-    std::unordered_map<std::string, std::unordered_map<std::string, IconPageRecord>> pages_;
-    std::unordered_map<std::string, std::unordered_map<std::string, IconPageRecord>> shyPages_;
-    mutable std::unordered_map<std::string, DecodedIcon> memCache_; // keyed by ident or "shy:<ident>"
-    mutable size_t memBytes_ = 0;
-    std::unordered_map<std::string, double> unreachableUntil_;
-    std::unordered_set<std::string> inFlight_;
-    std::atomic<bool> stopping_{false};
+    struct RuntimeState {
+        std::filesystem::path iconsDir;
+        std::mutex mutex;
+        std::unordered_map<std::string, std::unordered_map<std::string, IconPageRecord>> pages;
+        std::unordered_map<std::string, std::unordered_map<std::string, IconPageRecord>> shyPages;
+        std::unordered_map<std::string, DecodedIcon> memCache;
+        size_t memBytes = 0;
+        std::unordered_map<std::string, double> unreachableUntil;
+        std::unordered_set<std::string> inFlight;
+        std::atomic<bool> stopping{false};
+    };
+    static bool storeIconBytesInState(RuntimeState& st,
+                                      std::string_view pageUrl,
+                                      std::string_view iconUrl,
+                                      const std::vector<uint8_t>& rawBytes,
+                                      std::string_view contentType,
+                                      bool dark,
+                                      bool isPrivate,
+                                      const std::function<void()>& pruneFn,
+                                      const std::function<void()>& saveFn);
+    static void saveIndexOnState(RuntimeState& st, bool now);
+    std::shared_ptr<RuntimeState> st_;
 };
 
 } // namespace search::engine

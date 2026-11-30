@@ -59,6 +59,13 @@ int testAddress() {
     CHECK(!Address::url("hello world").has_value());
     CHECK(!Address::url("user@example.com").has_value());
     CHECK(!Address::url("javascript:alert(1)").has_value());
+    CHECK(!Address::url("http://").has_value());
+    CHECK(!Address::url("http://:80").has_value());
+    CHECK(!Address::url("[::1]garbage").has_value());
+    CHECK(!Address::url("[::1]:abc").has_value());
+    CHECK(!Address::url("https://example.com/\tbad").has_value());
+    CHECK(Address::url("ABOUT:blank") == "about:blank");
+    CHECK(!Address::sameSite("https://foo.github.io/a", "https://bar.github.io/b"));
 
     // Reachable & editable round-trip & withoutWWW / pretty
     CHECK(Address::reachable("http://0.0.0.0:8000/home") == "http://localhost:8000/home");
@@ -231,8 +238,14 @@ int testHistory() {
     {
         History reloaded(histPath);
         CHECK(reloaded.count() == 2);
-        const auto vCounts = reloaded.visitsTo({"github.com"});
+        const auto vCounts = reloaded.visitsTo({"github.com", "github.com/torvalds"});
         CHECK(vCounts.at("github.com") == 4); // 2 deep + 2 homepage credits
+        CHECK(vCounts.at("github.com/torvalds") == 2);
+        CHECK(reloaded.visitsTo({"github.com/tor"}).at("github.com/tor") == 0);
+        reloaded.retitle("https://www.github.com/torvalds/linux", "Linux");
+        reloaded.retitle("https://www.github.com/torvalds/linux", "Linux Kernel");
+        const auto sugsAfterRetitle = reloaded.suggestions("linux", 3, now);
+        CHECK(!sugsAfterRetitle.empty() && sugsAfterRetitle[0].score < 10.0);
         reloaded.clearAll();
         Disk::drain();
     }
@@ -249,11 +262,14 @@ int testBookmarksHomeAndInternalPages() {
     PrefsStore ps(prefsPath);
     Bookmarks bm(bmPath, &ps);
 
-    // Home tiles cap 12, homeSites cap 16
+    // Home tiles cap 12, duplicate reject, bidi clean, empty matches
     for (int i = 0; i < 14; ++i) {
         bm.addTile("Site " + std::to_string(i), "https://site" + std::to_string(i) + ".example");
     }
     CHECK(bm.tiles().size() == Bookmarks::maxHomeTiles);
+    CHECK(!bm.addTile("Dup Site 0", "https://site0.example"));
+    CHECK(Bookmarks::cleanTileName("A\xE2\x80\xAE" "B\t\tC") == "AB C");
+    CHECK(bm.matches("").empty());
     CHECK(!bm.addTile("Bad", "ftp://files.example"));
 
     // Netscape HTML import + Personal Toolbar flattening + withdraw
@@ -419,6 +435,22 @@ int testOmniboxAndTabManagerIntegration() {
     tabs.selectTab(t2);
     CHECK(tabs.openInternalPage(*hPage) == hTab && tabs.activeTabId() == hTab); // Reused existing tab!
 
+    // Private tab must hide non-private recent items on empty New Tab offers & Kind::Open label/title order
+    prefs.setFloatingNewTab(true);
+    const uint64_t privId = tabs.newTab("", {.select = true, .isPrivate = true});
+    omni.toggleNewTab();
+    CHECK(omni.offers().empty());
+    omni.dismiss();
+    prefs.setFloatingNewTab(false);
+    tabs.closeTab(privId);
+    tabs.selectTab(hTab);
+    const auto tabOffers = omni.buildTabOffers("example", false);
+    CHECK(!tabOffers.empty() && tabOffers[0].title == "example.com");
+    tabs.selectTab(t2);
+    omni.openThisTab(false, {});
+    CHECK(omni.typed() == "example.com");
+    omni.dismiss();
+
     // Closed tab ghost push + reopenClosedTab
     CHECK(tabs.closeTab(t2));
     CHECK(tabs.closedTabGhosts().size() == 1);
@@ -502,8 +534,17 @@ int testBookmarksBarAndHomeView() {
     const auto privTiles = HomeView::computeLayout(stageRect, prefs, bm, true, true, true);
     CHECK(privTiles.tileChips.size() == 2); // No Add chip in private tab
 
-    // Add via inline editor + keyboard Ctrl+Right reorder + Delete
+    // Add via inline editor (Name first -> Tab -> Address) + selection/double-click + moveTile reorder
+    HomeView::Callbacks editCb;
     home.openAddEditor();
+    for (wchar_t ch : std::wstring(L"Three")) home.handleChar(ch);
+    home.handleKeyDown(nullptr, VK_LEFT, false, true, false, bm, false, editCb);
+    home.handleChar(L'E');
+    CHECK(home.editor().name == "ThreE");
+    home.handleKeyDown(nullptr, 'A', true, false, false, bm, false, editCb);
+    for (wchar_t ch : std::wstring(L"Three")) home.handleChar(ch);
+    CHECK(home.editor().name == "Three");
+    home.handleKeyDown(VK_TAB, false, false, bm, false, editCb);
     for (wchar_t ch : std::wstring(L"three.example")) home.handleChar(ch);
     CHECK(home.submitEditor(bm));
     CHECK(bm.tiles().size() == 3);
@@ -511,7 +552,7 @@ int testBookmarksBarAndHomeView() {
     HomeView::Callbacks cb;
     home.renderContent(nullptr, nullptr, stageRect, prefs, bm, nullptr, true, true, false, false);
     // Populate lastLayout cleanly via computeLayout + test keyboard reorder on bookmarks directly
-    CHECK(bm.moveTile(bm.tiles()[0].id, 2));
+    CHECK(bm.moveTile(bm.tiles()[0].id, 1));
     CHECK(bm.tiles()[1].title == "One");
 
     bm.clearAll();
@@ -584,16 +625,27 @@ int testOmniboxOverlayAndInternalPageView() {
           std::abs(inlineLay.pillRect.left - addrBarR.left) < 0.1f &&
           inlineLay.listRect.top > addrBarR.bottom);
 
-    // InternalPageView search & clear modal keyboard handling
+    // InlineTextField double-click & Ctrl+A selection
+    InlineTextField tf;
+    tf.setTextUtf8("hello world", false);
+    CHECK(!tf.hasSelection());
+    tf.onLeftDown(0.0f, true);
+    CHECK(tf.isFocused() && tf.hasSelection() && tf.selStart() == 0 && tf.selEnd() == 11);
+
+    // InternalPageView search, Ctrl+A selection & clear modal keyboard handling
     InternalPageView ipv;
     const auto histPage = InternalPage::parse("search://history");
     ipv.onPageActivated(*histPage);
+    CHECK(!ipv.isHuntFocused());
     InternalPageView::Callbacks ipCb;
     ipv.handleChar(L'g', ipCb);
     ipv.handleChar(L'i', ipCb);
     CHECK(ipv.searchQuery() == "gi");
     ipv.handleKeyDown(VK_BACK, ipCb);
     CHECK(ipv.searchQuery() == "g");
+    ipv.handleKeyDown(nullptr, 'A', true, false, ipCb);
+    ipv.handleChar(L'x', ipCb);
+    CHECK(ipv.searchQuery() == "x");
     ipv.setClearingModalOpen(true);
     CHECK(ipv.isClearingModalOpen());
     ipv.handleKeyDown(VK_ESCAPE, ipCb);

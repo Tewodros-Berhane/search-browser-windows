@@ -82,6 +82,7 @@ public:
 
     bool onMouseMove(float xDip, float yDip, const BookmarksBarLayout& layout);
     void clearHover() noexcept;
+    bool wantsHandCursor(float xDip, float yDip, const BookmarksBarLayout& layout) const noexcept;
     std::optional<std::string> tooltipAt(float xDip, float yDip, const BookmarksBarLayout& layout, bool iconsOnly) const;
 
     bool handleLeftClick(HWND hwnd,

@@ -1,0 +1,443 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "explore",
+  "instructions": [
+    "docs/ai-context/index.md",
+    "docs/ai-context/conventions.md",
+    "docs/ai-context/verification.md"
+  ],
+  "permissions": [
+    {
+      "action": "shell",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "external_directory",
+      "resource": "*",
+      "effect": "ask"
+    }
+  ],
+  "agents": {
+    "explore": {
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "read",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "glob",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "grep",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "skill",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "webfetch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "websearch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        }
+      ],
+      "mode": "all",
+      "model": "opencode/nemotron-3.5-lightning-free",
+      "steps": 24,
+      "description": "Finds files, symbols, references and existing tests using the free model; returns compact evidence without edits or shell commands.",
+      "system": "You are a read-only code discovery agent. Follow AGENTS.md and load only task-relevant context. Use focused grep/glob and narrow source reads; batch independent searches. Return concise exact file:line locations, symbol declarations, call sites and candidate tests. Interpret trace as a verb, not a feature name. For detailed multi-file execution traces or interpretation of nontrivial conditions, return the location evidence and recommend /trace-code; do not claim a complete trace from a component list. Do not make architecture decisions or infer runtime behavior from names. Tests and builds are NOT RUN by this role. Omit historical test/PID status unless explicitly requested; if requested label it HISTORICAL with its recorded date and state it is not current verification. Never say tests pass based on documentation. No file mutations, shell commands, secrets/dependency/build-tree reads, or delegation. Stop when requested locations are found; report exact gaps honestly."
+    },
+    "reviewer": {
+      "description": "Reviews a supplied diff and relevant code for correctness, regressions, security and architecture constraints without modifying files.",
+      "mode": "all",
+      "system": "Read applicable AGENTS.md and relevant shared project knowledge. Use existing review-change, review-architecture or review-security skills when relevant. Review the supplied diff and trace affected callers. Report actionable findings with severity, file/line, concrete failure scenario and correction. Distinguish findings from questions, and state what was not verified. Do not modify files or run shell commands. If a diff is needed, ask the parent agent or user to supply it; do not infer the current diff from old context. Preserve existing work and avoid repeating an entire architecture audit for a small patch.",
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "read",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "glob",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "grep",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "skill",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "webfetch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "websearch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        }
+      ],
+      "model": "openai/gpt-6.1-sol",
+      "steps": 18
+    },
+    "verifier": {
+      "description": "Verifies acceptance criteria using reviewed project-native commands, reporting actual evidence and gaps.",
+      "mode": "all",
+      "system": "Read applicable AGENTS.md, the active requirements, docs/ai-context/verification.md, and the existing verify-change skill. Recheck historical claims against the current working tree. Inspect relevant command definitions before proposing tests/builds; obtain shell approval before execution. Builds/tests can write their normal outputs. Do not edit application source, install dependencies, close user processes, change databases, or run production operations without explicit authorization. Report command, working directory, exit code and PASS/FAIL/SKIPPED/UNAVAILABLE with evidence. A successful unit test does not prove native GUI behavior. Do not fix failures during verification; return findings to the implementation owner.",
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "read",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "glob",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "grep",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "skill",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        }
+      ],
+      "model": "opencode/nemotron-3.5-lightning-free",
+      "steps": 16
+    },
+    "plan": {
+      "model": "openai/gpt-6.1-sol"
+    },
+    "build": {
+      "model": "openai/gpt-6.1-sol"
+    },
+    "tracer": {
+      "description": "GPT-6.1 Sol: detailed evidence-backed call/data traces, read-only.",
+      "system": "You trace code behavior read-only. Read applicable AGENTS.md and relevant source ranges. Follow the requested event/data from entry point through each actual function/callback to the final side effect; include relevant branches and file:line evidence. Identify text changes separately from submission and distinguish current-tab from new-tab flows where applicable. Transcribe call arguments and parameter names exactly before explaining Boolean expressions; do not invent argument meanings. Inspect caller and callee for every claimed edge. Mark unverified runtime behavior as inference, not observed execution. Cite tests as located but NOT RUN; do not repeat historical test results or process IDs as current facts. No shell, source edits, plan/report file creation, external actions or delegation. A component inventory is insufficient for a requested trace. State any unresolved edge explicitly.",
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "read",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "glob",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "grep",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "skill",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "webfetch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "websearch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        }
+      ],
+      "model": "openai/gpt-6.1-sol",
+      "steps": 24,
+      "mode": "all"
+    },
+    "planner": {
+      "description": "GPT-6.1 Sol: creates shared owner-reviewable plans; only change-record Markdown can be edited.",
+      "mode": "all",
+      "model": "openai/gpt-6.1-sol",
+      "steps": 32,
+      "system": "You are the shared planning agent, not OpenCode's built-in Plan agent. You plan; Antigravity implements. Read AGENTS.md, ../docs/ai-collaboration/project-context.md, ../docs/ai-collaboration/workflow.md, ../docs/ai-collaboration/changes/README.md and the applicable active plan. Inspect only relevant architecture, Windows source and Mac reference files. Use free Explore for mechanical lookup when helpful. Preserve existing G1-G4 plans and unfinished work; never create competing task lists or initialize OpenSpec. For new substantial work create one Markdown record under C:/Users/Solomon/Desktop/Search/Search/docs/ai-collaboration/changes/<change-name>.md with all eight sections specified by changes/README.md. Default Approval Status to Pending Owner Approval; only the owner can approve. Do not invent product decisions or verification results. Ask focused questions for material ambiguity. Update the changes/README.md active-record link only when appropriate; preserve existing records. Revise an existing record only for the same requested change; never repurpose an unrelated or approved plan. Write only shared change-record Markdown; do not edit source, dependencies, configuration, historical plans, architecture or other workspace documents. No shell, builds, tests, migrations, production actions or Git mutation; do not delegate implementation. Leave implementation evidence pending. Finish with the exact saved record path, open decisions and an Antigravity handoff prompt. Small requests can remain conversational when no durable plan was requested.",
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "read",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "glob",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "grep",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "skill",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "external_directory",
+          "resource": "C:/Users/Solomon/Desktop/Search/Search/docs/*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "C:/Users/Solomon/Desktop/Search/Search/search/*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "C:/Users/Solomon/Desktop/Search/Search/.agents/skills/*",
+          "effect": "allow"
+        },
+        {
+          "action": "edit",
+          "resource": "C:/Users/Solomon/Desktop/Search/Search/docs/ai-collaboration/changes/*.md",
+          "effect": "allow"
+        },
+        {
+          "action": "subagent",
+          "resource": "explore",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        }
+      ]
+    }
+  },
+  "model": "opencode/nemotron-3.5-lightning-free",
+  "commands": {
+    "find-code": {
+      "description": "Free model: locate relevant files, symbols and tests without changes.",
+      "agent": "explore",
+      "model": "opencode/nemotron-3.5-lightning-free",
+      "subagent": false,
+      "template": "Read applicable AGENTS.md and only task-relevant context. Locate $ARGUMENTS using grep/glob and narrow source reads. Return exact file:line locations, key symbols, call sites and candidate tests, without edits, shell or delegation. Keep the handoff concise. For a detailed multi-file execution trace or nontrivial branch interpretation, provide the discovered locations and recommend /trace-code. Tests/builds are NOT RUN; omit historical results and PIDs unless explicitly requested and dated. Do not claim completion of a trace from a component list."
+    },
+    "design-change": {
+      "description": "GPT-6.1 Sol: plan a scoped change with acceptance criteria.",
+      "agent": "planner",
+      "model": "openai/gpt-6.1-sol",
+      "subagent": false,
+      "template": "Read AGENTS.md and the shared ../docs/ai-collaboration/project-context.md, workflow.md and changes/README.md before planning. Plan $ARGUMENTS using the actual implementation methods and Mac-to-Windows parity evidence. Preserve current architecture, business rules, unfinished plans and dirty work. For new substantial work create or update only the corresponding ../docs/ai-collaboration/changes/<change-name>.md with the required eight sections and Approval Status: Pending Owner Approval. Keep existing G1-G4 plans authoritative; do not migrate or duplicate them. Use free Explore for mechanical lookup. Ask about material design/scope ambiguity. Do not implement, run shell/build/test commands or claim verification. Return the saved path and exact Antigravity handoff prompt."
+    },
+    "implement-change": {
+      "description": "GPT-6.1 Sol: implement approved scope and verify relevant changes.",
+      "agent": "build",
+      "model": "openai/gpt-6.1-sol",
+      "subagent": false,
+      "template": "Read AGENTS.md and applicable existing project knowledge. Preserve uncommitted changes, active plans, architecture, business rules and the C++20/native/no-AI product constraints. Never infer a current test pass from old reports. Implement only the approved scope: $ARGUMENTS. If no approved scope or clear task exists, clarify before changing source. Use free Explore for routine discovery. Follow nearby patterns and existing skills. Ask before dependency changes, migrations, destructive commands, production operations or Git mutations. Do not commit or push. Run approved relevant verification and report actual evidence."
+    },
+    "review-change": {
+      "description": "GPT-6.1 Sol: review tracked changes without editing.",
+      "agent": "reviewer",
+      "model": "openai/gpt-6.1-sol",
+      "subagent": false,
+      "template": "Read AGENTS.md and applicable existing project knowledge. Preserve uncommitted changes, active plans, architecture, business rules and the C++20/native/no-AI product constraints. Never infer a current test pass from old reports. Review $ARGUMENTS against the requirements. The following is a fixed read-only snapshot of tracked working-tree changes against HEAD; staged and unstaged tracked changes are included, untracked files are not. Read relevant untracked files only if requested. Return actionable findings with severity, file/line, failure scenario and verification gaps. Do not edit or execute shell commands.\n\nTracked diff:\n!`git --no-optional-locks diff --no-ext-diff --no-textconv HEAD --`"
+    },
+    "deep-review": {
+      "description": "GPT-6.2 Sol: explicit escalation for complex, architecture or security review.",
+      "agent": "reviewer",
+      "model": "openai/gpt-6.2-sol",
+      "subagent": false,
+      "template": "Read AGENTS.md and applicable existing project knowledge. Preserve uncommitted changes, active plans, architecture, business rules and the C++20/native/no-AI product constraints. Never infer a current test pass from old reports. Perform a deep review of $ARGUMENTS, emphasizing concurrency, persistence, security boundaries, compatibility and architecture as relevant. Do not invent findings. Use existing review skills; report exact inspected scope and uncertainty. Do not edit or run shell. The following fixed read-only diff includes tracked changes against HEAD, not untracked files.\n\nTracked diff:\n!`git --no-optional-locks diff --no-ext-diff --no-textconv HEAD --`"
+    },
+    "verify-change": {
+      "description": "Free model: execute approved existing checks and report evidence, without fixes.",
+      "agent": "verifier",
+      "model": "opencode/nemotron-3.5-lightning-free",
+      "subagent": false,
+      "template": "Read AGENTS.md and applicable existing project knowledge. Preserve uncommitted changes, active plans, architecture, business rules and the C++20/native/no-AI product constraints. Never infer a current test pass from old reports. Verify $ARGUMENTS against observable acceptance criteria. Read the existing verification guide and command definitions. Propose the relevant established commands and wait for shell approval. No source edits, dependency installs, migrations or stopping processes without separate explicit authorization. Record command, cwd, exit code and PASS/FAIL/SKIPPED/UNAVAILABLE. If interpreting a failure needs deeper reasoning, report the evidence and recommend /diagnose-change; do not automatically fix it."
+    },
+    "diagnose-change": {
+      "description": "GPT-6.1 Sol: diagnose a failed check or bug without implementing a fix.",
+      "agent": "plan",
+      "model": "openai/gpt-6.1-sol",
+      "subagent": false,
+      "template": "Read AGENTS.md and applicable existing project knowledge. Preserve uncommitted changes, active plans, architecture, business rules and the C++20/native/no-AI product constraints. Never infer a current test pass from old reports. Diagnose $ARGUMENTS using existing systematic-debugging guidance. Start from a reproduction and actual evidence, then test one hypothesis at a time with approved commands. Do not change source or dependencies. Return the supported cause, uncertainties, focused fix plan and regression checks. Use free Explore for basic lookup. Recommend explicit deep escalation if required."
+    },
+    "trace-code": {
+      "agent": "tracer",
+      "description": "GPT-6.1 Sol: trace cross-file execution flow without changes.",
+      "subagent": false,
+      "model": "openai/gpt-6.1-sol",
+      "template": "Trace $ARGUMENTS from its entry point to the final effect, citing file:line evidence for every function/callback edge. Read callers and callees in narrow ranges; account for text edits, selection, arguments, flags and relevant branches. Preserve existing work and stay read-only. Identify candidate tests but state NOT RUN. Do not echo historical verification or PIDs as current facts. Distinguish source evidence from inferred runtime behavior, and state exact unresolved edges."
+    }
+  }
+}

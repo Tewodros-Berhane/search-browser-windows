@@ -18,3 +18,21 @@ skills-lock.json
 *.lib
 *.exp
 CMakeUserPresets.json
+
+# Proposed scoped exceptions: review before applying.
+!/AGENTS.md
+!/docs/
+/docs/*
+!/docs/ai-context/
+!/docs/ai-context/**
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/understand-codebase/
+!/.agents/skills/implement-change/
+!/.agents/skills/debug-systematically/
+!/.agents/skills/review-change/
+!/.agents/skills/review-architecture/
+!/.agents/skills/review-security/
+!/.agents/skills/verify-change/

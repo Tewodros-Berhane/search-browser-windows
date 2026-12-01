@@ -155,12 +155,76 @@ inline constexpr float gripWidth = 4.0f;
 inline constexpr float gripRest = 28.0f;
 inline constexpr float gripLit = 40.0f;
 
+// Sidebar, PinGrid, Top-Strip Groups & Virtualization (Side.swift, TabBar.swift, TabGroups.swift parity)
+inline constexpr float sideGap = 2.0f;
+inline constexpr float groupInset = 4.0f;
+inline constexpr float groupHeadingHeight = 24.0f;
+inline constexpr float keepLineHeight = 18.0f;
+inline constexpr float pinSquareCompact = 34.0f;
+inline constexpr float pinSquareRoomy = 44.0f;
+inline constexpr float pinGridGap = 4.0f;
+inline constexpr float pinGridMinCell = 20.0f;
+inline constexpr int pinGridMaxCols = 4;
+inline constexpr float playerGap = 4.0f;
+inline constexpr float footBoxHeight = 36.0f;
+inline constexpr float footButtonPitch = 28.0f;
+inline constexpr float foldDoorWidth = 30.0f;
+inline constexpr float doorsSlack = 12.0f;
+inline constexpr float stripPull = 24.0f;
+inline constexpr float resizeEdgeHitDip = 12.0f;
+inline constexpr float spaceDotWidth = 26.0f;
+inline constexpr float profileDoorWidth = 26.0f;
+inline constexpr float tabBarBandHeight = 30.0f;
+inline constexpr float pinLineSpace = 3.0f;
+inline constexpr float groupBandAirSpace = 8.0f;
+inline constexpr float columnWindowFallbackRoom = 1200.0f;
+inline constexpr float columnWindowStepsPerRoom = 6.0f;
+inline constexpr double tabWidthHoldSec = 0.50;
+
 // Window sizing constraints (App.swift parity)
 inline constexpr float minWindowWidth = 640.0f;
 inline constexpr float minWindowHeight = 420.0f;
 inline constexpr float defaultWindowWidth = 1180.0f;
 inline constexpr float defaultWindowHeight = 780.0f;
 } // namespace Metrics
+
+/// Fold, edge hover reveal, and fling constants (Fold.swift parity).
+namespace FoldMetrics {
+inline constexpr float edge = 6.0f;
+inline constexpr float hiddenEdge = 28.0f;
+inline constexpr float trueEdge = 4.0f;
+inline constexpr double askWaitSec = 0.25;
+inline constexpr double askRetrySec = 0.02;
+inline constexpr float overshoot = 48.0f;
+inline constexpr double flingHoldSec = 0.60;
+inline constexpr double graceSec = 0.065;
+inline constexpr float fullScreenCorner = 60.0f;
+inline constexpr float topStrip = 12.0f;
+inline constexpr double dwellSec = 0.05;
+inline constexpr double turnLockSec = 0.60;
+inline constexpr double pageDrawWaitSec = 0.12;
+} // namespace FoldMetrics
+
+/// Active LensMotion physics and liquid/solid tab highlight tokens (LiquidTab.swift & Tab.swift parity).
+namespace HighlightTokens {
+inline constexpr float tabCornerRadius = 9.0f;
+inline constexpr double lensPull = 320.0;
+inline constexpr double lensDamping = 27.0;
+inline constexpr double lensInitialDt = 1.0 / 120.0;
+inline constexpr double lensMaxDt = 1.0 / 30.0;
+inline constexpr double lensRestDistance = 0.25;
+inline constexpr double lensRestSpeed = 4.0;
+inline constexpr double lensMaxStretch = 0.12;
+inline constexpr double lensStretchDivisor = 10000.0;
+inline constexpr double lensMovingDivisor = 600.0;
+inline constexpr float liquidLightTintAlpha = 0.07f;
+inline constexpr float liquidLightBorderAlpha = 0.12f;
+inline constexpr float liquidLightBorderWidth = 0.5f;
+inline constexpr float selectionBorderAlpha = 0.35f;
+inline constexpr float selectionBorderWidth = 1.0f;
+inline constexpr float readingFillAlpha = 0.055f;
+inline constexpr double readingFadeSec = 0.15;
+} // namespace HighlightTokens
 
 /// Card framing constants & pixel-snapping helpers (Design.swift: CardEdge, PixelOffset).
 namespace CardEdge {

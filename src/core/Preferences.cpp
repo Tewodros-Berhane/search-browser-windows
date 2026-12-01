@@ -259,6 +259,13 @@ Preferences::Preferences(PrefsStore& store, std::filesystem::path folder)
     if (!spaceForOtherLinks_.has_value()) {
         spaceForOtherLinks_ = store_.getString("spaces.routeOther");
     }
+    if (spaceForOtherLinks_) {
+        if (const auto norm = models::normalizeUuid(*spaceForOtherLinks_)) {
+            spaceForOtherLinks_ = *norm;
+        } else {
+            spaceForOtherLinks_.reset();
+        }
+    }
     profilesInOneWindow_ = store_.boolOr("profiles.oneWindow", false);
     listsPins_ = store_.boolOr("pins.list", false);
     pinFolders_ = Retired::on("pins.folders", store_);
@@ -789,6 +796,56 @@ void Preferences::setUpdateHiddenBuild(int v) {
     if (assign(updateHiddenBuild_, v)) { store_.setInt("update.notice.hidden", v); notifyObservers(); }
 }
 
+std::string Preferences::actualSizeTitle() const {
+    const int pct = static_cast<int>(std::lround(pageZoom_ * 100.0));
+    return pct == 100 ? "Actual Size" : ("Actual Size (" + std::to_string(pct) + "%)");
+}
+
+const std::vector<double>& Preferences::zoomStops() {
+    static const std::vector<double> stops = []() {
+        std::vector<double> out;
+        for (int p = 50; p <= 300; p += 5) out.push_back(static_cast<double>(p) / 100.0);
+        return out;
+    }();
+    return stops;
+}
+
+std::optional<double> Preferences::tabLifeSeconds() const noexcept {
+    switch (tabLife_) {
+    case design::TabLife::Never: return std::nullopt;
+    case design::TabLife::HalfDay: return 12.0 * 3600.0;
+    case design::TabLife::Day: return 24.0 * 3600.0;
+    case design::TabLife::Week: return 7.0 * 24.0 * 3600.0;
+    case design::TabLife::Month: return 30.0 * 24.0 * 3600.0;
+    }
+    return std::nullopt;
+}
+
+#define SEARCH_SET_RUNTIME(Method, Member) \
+    void Preferences::Method(bool v) { if (assign(Member, v)) notifyObservers(); }
+
+SEARCH_SET_RUNTIME(setUsesTabGroups, usesTabGroups_)
+SEARCH_SET_RUNTIME(setPinNumberGoesBack, pinNumberGoesBack_)
+SEARCH_SET_RUNTIME(setSharesPins, sharesPins_)
+SEARCH_SET_RUNTIME(setSwitcherKeys, switcherKeys_)
+SEARCH_SET_RUNTIME(setKeepsSitesAwake, keepsSitesAwake_)
+SEARCH_SET_RUNTIME(setSplitView, splitView_)
+SEARCH_SET_RUNTIME(setSearchesSites, searchesSites_)
+SEARCH_SET_RUNTIME(setSitesInPanel, sitesInPanel_)
+SEARCH_SET_RUNTIME(setShowsReading, showsReading_)
+SEARCH_SET_RUNTIME(setShowsPinCounts, showsPinCounts_)
+SEARCH_SET_RUNTIME(setTabClickAddressOnly, tabClickAddressOnly_)
+SEARCH_SET_RUNTIME(setNarrowsToIcons, narrowsToIcons_)
+SEARCH_SET_RUNTIME(setShowsPlayer, showsPlayer_)
+SEARCH_SET_RUNTIME(setNewTabAfterLast, newTabAfterLast_)
+SEARCH_SET_RUNTIME(setTabsGive, tabsGive_)
+SEARCH_SET_RUNTIME(setUndoReopensTab, undoReopensTab_)
+SEARCH_SET_RUNTIME(setHomeGrid, homeGrid_)
+SEARCH_SET_RUNTIME(setFrontLinksBeside, frontLinksBeside_)
+SEARCH_SET_RUNTIME(setPinFolders, pinFolders_)
+SEARCH_SET_RUNTIME(setPinPreviews, pinPreviews_)
+
+#undef SEARCH_SET_RUNTIME
 #undef SEARCH_SET_BOOL
 #undef SEARCH_SET_STR
 #undef SEARCH_SET_ENUM

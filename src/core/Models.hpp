@@ -1,13 +1,60 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace search::models {
+
+/// True when `s` is a valid hyphenated UUID (case-insensitive 8-4-4-4-12 hex).
+inline bool isValidUuid(std::string_view s) noexcept {
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < 36; ++i) {
+        const char ch = s[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-') return false;
+            continue;
+        }
+        const bool isHex = (ch >= '0' && ch <= '9') ||
+                           (ch >= 'a' && ch <= 'f') ||
+                           (ch >= 'A' && ch <= 'F');
+        if (!isHex) return false;
+    }
+    return true;
+}
+
+/// Normalizes a valid UUID to uppercase hyphenated 8-4-4-4-12 matching Swift `UUID.uuidString`.
+inline std::optional<std::string> normalizeUuid(std::string_view s) {
+    if (!isValidUuid(s)) return std::nullopt;
+    std::string out(s);
+    for (char& ch : out) {
+        if (ch >= 'a' && ch <= 'f') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    return out;
+}
+
+/// Decodes raw 16 bytes from a valid hyphenated UUID.
+inline std::optional<std::array<uint8_t, 16>> uuidBytes(std::string_view s) noexcept {
+    if (!isValidUuid(s)) return std::nullopt;
+    auto hexVal = [](char c) noexcept -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + (c - 'a'));
+        return static_cast<uint8_t>(10 + (c - 'A'));
+    };
+    std::array<uint8_t, 16> out{};
+    size_t bi = 0;
+    for (size_t i = 0; i < 36 && bi < 16; ++i) {
+        if (s[i] == '-') continue;
+        out[bi++] = static_cast<uint8_t>((hexVal(s[i]) << 4) | hexVal(s[i + 1]));
+        ++i;
+    }
+    return out;
+}
 
 struct SpaceGradient {
     std::vector<std::string> colours;
@@ -47,16 +94,21 @@ struct PinDef {
     std::optional<std::string> folder;
     std::optional<std::string> pair;
     std::optional<bool> titled;
+    std::string extraJson; // Preserved unknown JSON object fields
+
+    bool operator==(const PinDef& other) const noexcept = default;
 };
 
 struct FeedItem {
     std::string id;
     std::string title;
     std::string link;
+    std::string extraJson;
 };
 
 struct PinFolder {
     static constexpr int maxDepth = 3;
+    static constexpr size_t maxNameLength = 200;
 
     std::string id;
     std::string name;
@@ -64,6 +116,9 @@ struct PinFolder {
     bool collapsed = false;
     std::optional<std::string> feed;
     std::optional<std::vector<FeedItem>> items;
+    std::string extraJson;
+
+    bool isLive() const noexcept { return feed.has_value(); }
 };
 
 struct TabGroup {
@@ -71,6 +126,19 @@ struct TabGroup {
     std::string name;
     bool collapsed = false;
     std::optional<int> colour;
+    std::string extraJson;
+
+    /// Deterministic positive 31-bit integer from the first 4 UUID bytes (`TabGroup.number`).
+    static int number(std::string_view uuid) noexcept {
+        const auto bytes = uuidBytes(uuid);
+        if (!bytes) return 1;
+        const auto& u = *bytes;
+        const int n = ((static_cast<int>(u[0] & 0x7F)) << 24) |
+                      (static_cast<int>(u[1]) << 16) |
+                      (static_cast<int>(u[2]) << 8) |
+                      static_cast<int>(u[3]);
+        return n == 0 ? 1 : n;
+    }
 };
 
 struct TabSplit {
@@ -140,6 +208,7 @@ struct SessionEntry {
     std::optional<std::string> twinID;
     std::optional<std::string> lifted;
     std::optional<bool> unseen;
+    std::string extraJson;
 };
 
 struct SessionSplit {
@@ -147,6 +216,7 @@ struct SessionSplit {
     TabSplit::Axis axis = TabSplit::Axis::Horizontal;
     std::vector<double> sizes;
     std::optional<int> focused;
+    std::string extraJson;
 };
 
 struct SessionShape {
@@ -154,6 +224,7 @@ struct SessionShape {
     int active = 0;
     std::optional<std::vector<TabGroup>> groups;
     std::vector<SessionSplit> splits;
+    std::string extraJson;
 };
 
 struct Bookmark {

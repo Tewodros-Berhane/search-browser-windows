@@ -213,7 +213,7 @@ std::optional<UrlParts> Address::parseUrl(std::string_view raw) {
                 out.host = Fuzzy::toLowerAscii(hostPort);
             }
         }
-        if (out.host.empty()) return std::nullopt;
+        if (out.host.empty() && !(out.scheme == "file" && !out.path.empty())) return std::nullopt;
         if (!out.port.empty()) {
             for (char c : out.port) {
                 if (c < '0' || c > '9') return std::nullopt;

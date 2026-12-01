@@ -97,6 +97,8 @@ public:
 
     double pageZoom() const noexcept { return pageZoom_; }
     void setPageZoom(double v);
+    std::string actualSizeTitle() const;
+    static const std::vector<double>& zoomStops();
 
     // --- Sidebar & Tabs ---
     bool sidebar() const noexcept { return sidebar_; }
@@ -203,7 +205,9 @@ public:
     void setShowsTabShortcuts(bool v);
 
     bool showsReading() const noexcept { return showsReading_; }
+    void setShowsReading(bool v);
     bool showsPinCounts() const noexcept { return showsPinCounts_; }
+    void setShowsPinCounts(bool v);
 
     bool highContrastText() const noexcept { return highContrastText_; }
     void setHighContrastText(bool v);
@@ -212,6 +216,7 @@ public:
     void setShowsAddress(bool v);
 
     bool tabClickAddressOnly() const noexcept { return tabClickAddressOnly_; }
+    void setTabClickAddressOnly(bool v);
 
     bool tabClickKeepsName() const noexcept { return tabClickKeepsName_; }
     void setTabClickKeepsName(bool v);
@@ -235,7 +240,39 @@ public:
     bool shrinks() const noexcept { return sidebar_ && foldsToIcons_ && !sideHides_; }
     bool showsPinRows() const noexcept { return listsPins_ && sidebar_; }
     bool showsPinFolders() const noexcept { return pinFolders_ && showsPinRows(); }
-    bool showsSharedPins() const noexcept { return usesSpaces_; }
+    bool showsSharedPins() const noexcept { return sharesPins_ && usesSpaces_; }
+    bool footPuzzle() const noexcept { return !hidesExtensionsDoor_ && !toolbar(); }
+    bool showsProfileDoor(bool severalProfiles) const noexcept { return severalProfiles && sidebar_; }
+    std::optional<double> tabLifeSeconds() const noexcept;
+
+    // --- Command-only Runtime Flags (`Prefs.swift`, never persisted to disk) ---
+    bool usesTabGroups() const noexcept { return usesTabGroups_; }
+    void setUsesTabGroups(bool v);
+    bool pinNumberGoesBack() const noexcept { return pinNumberGoesBack_; }
+    void setPinNumberGoesBack(bool v);
+    bool sharesPins() const noexcept { return sharesPins_; }
+    void setSharesPins(bool v);
+    bool switcherKeys() const noexcept { return switcherKeys_; }
+    void setSwitcherKeys(bool v);
+    bool keepsSitesAwake() const noexcept { return keepsSitesAwake_; }
+    void setKeepsSitesAwake(bool v);
+    bool splitView() const noexcept { return splitView_; }
+    void setSplitView(bool v);
+    bool searchesSites() const noexcept { return searchesSites_; }
+    void setSearchesSites(bool v);
+    bool sitesInPanel() const noexcept { return sitesInPanel_; }
+    void setSitesInPanel(bool v);
+
+    // --- In-memory Test Setters for Retired G5 Flags (`Prefs.swift` parity) ---
+    void setNarrowsToIcons(bool v);
+    void setShowsPlayer(bool v);
+    void setNewTabAfterLast(bool v);
+    void setTabsGive(bool v);
+    void setUndoReopensTab(bool v);
+    void setHomeGrid(bool v);
+    void setFrontLinksBeside(bool v);
+    void setPinFolders(bool v);
+    void setPinPreviews(bool v);
     bool showsSpaceButtons() const noexcept { return spaceButtons_ && usesSpaces_; }
     bool sideBookmarks() const noexcept { return sidebar_ && bookmarksBar_ && bookmarksInSidebar_; }
     int helmDoors() const noexcept { return (!hidesBack_ ? 1 : 0) + (!hidesForward_ ? 1 : 0) + (!hidesReload_ ? 1 : 0); }
@@ -719,6 +756,16 @@ private:
     bool installsUpdates_ = true;
     bool showsUpdateReady_ = true;
     int updateHiddenBuild_ = 0;
+
+    // Command-only properties (Prefs.swift lines 430, 1218, 1263, 1274, 1324, 1330)
+    bool usesTabGroups_ = true;
+    bool pinNumberGoesBack_ = true;
+    bool sharesPins_ = true;
+    bool switcherKeys_ = true;
+    bool keepsSitesAwake_ = true;
+    bool splitView_ = true;
+    bool searchesSites_ = true;
+    bool sitesInPanel_ = true;
 };
 
 } // namespace search::core

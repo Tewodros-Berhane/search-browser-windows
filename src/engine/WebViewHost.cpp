@@ -1436,6 +1436,62 @@ void WebViewHost::executeScript(const std::wstring& js,
 #endif
 }
 
+void WebViewHost::executeScriptInAllFrames(const std::wstring& js, std::function<void()> onDone) {
+#if defined(SEARCH_HAS_WEBVIEW2) && SEARCH_HAS_WEBVIEW2
+    if (!webview_) {
+        if (onDone) onDone();
+        return;
+    }
+    struct FanState {
+        size_t remaining = 0;
+        std::function<void()> done;
+    };
+    auto st = std::make_shared<FanState>();
+    st->done = std::move(onDone);
+
+    std::vector<Microsoft::WRL::ComPtr<ICoreWebView2Frame2>> targets;
+    for (const auto& sf : subframes_) {
+        Microsoft::WRL::ComPtr<ICoreWebView2Frame2> f2;
+        if (sf.frame && SUCCEEDED(sf.frame.As(&f2)) && f2) {
+            targets.push_back(std::move(f2));
+        }
+    }
+    st->remaining = 1 + targets.size();
+
+    auto life = alive_;
+    auto onOne = [life, st](HRESULT, LPCWSTR) {
+        if (!*life) return;
+        if (--(st->remaining) == 0 && st->done) {
+            auto fn = std::move(st->done);
+            fn();
+        }
+    };
+
+    webview_->ExecuteScript(
+        js.c_str(),
+        Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+            [onOne](HRESULT hr, LPCWSTR res) -> HRESULT {
+                onOne(hr, res);
+                return S_OK;
+            })
+            .Get());
+
+    for (auto& f2 : targets) {
+        f2->ExecuteScript(
+            js.c_str(),
+            Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [onOne](HRESULT hr, LPCWSTR res) -> HRESULT {
+                    onOne(hr, res);
+                    return S_OK;
+                })
+                .Get());
+    }
+#else
+    (void)js;
+    if (onDone) onDone();
+#endif
+}
+
 void WebViewHost::queryAnyFrameTrue(const std::wstring& js, std::function<void(bool anyTrue)> cb) {
 #if defined(SEARCH_HAS_WEBVIEW2) && SEARCH_HAS_WEBVIEW2
     if (!webview_) {

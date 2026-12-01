@@ -9,6 +9,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <propvarutil.h>
+#include <shlwapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #endif
 
 namespace search::engine {
@@ -204,6 +208,85 @@ void KeptPicture::resetFolderForLaunch(const std::filesystem::path& folder) {
     std::error_code ec;
     std::filesystem::remove_all(folder, ec);
     std::filesystem::create_directories(folder, ec);
+}
+
+std::vector<uint8_t> KeptPicture::scaleJpegWidth(const std::vector<uint8_t>& jpegBytes,
+                                                 int maxWidthPx,
+                                                 float quality) {
+    if (jpegBytes.empty() || maxWidthPx <= 0) return jpegBytes;
+#ifdef _WIN32
+    Microsoft::WRL::ComPtr<IStream> inStream;
+    inStream.Attach(SHCreateMemStream(jpegBytes.data(), static_cast<UINT>(jpegBytes.size())));
+    if (!inStream) return jpegBytes;
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))) || !factory) {
+        return jpegBytes;
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromStream(inStream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) ||
+        !decoder) {
+        return jpegBytes;
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return jpegBytes;
+
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || static_cast<int>(w) <= maxWidthPx) {
+        return jpegBytes;
+    }
+    const UINT newW = static_cast<UINT>(maxWidthPx);
+    const UINT newH = std::max<UINT>(1u, static_cast<UINT>((static_cast<uint64_t>(h) * newW) / w));
+
+    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(frame.Get(), newW, newH, WICBitmapInterpolationModeFant))) {
+        return jpegBytes;
+    }
+
+    Microsoft::WRL::ComPtr<IStream> outStream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &outStream)) || !outStream) return jpegBytes;
+    Microsoft::WRL::ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(outStream.Get(), WICBitmapEncoderNoCache))) {
+        return jpegBytes;
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> outFrame;
+    Microsoft::WRL::ComPtr<IPropertyBag2> props;
+    if (FAILED(encoder->CreateNewFrame(&outFrame, &props)) || !outFrame) return jpegBytes;
+    if (props) {
+        PROPBAG2 opt{};
+        opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+        VARIANT var;
+        VariantInit(&var);
+        var.vt = VT_R4;
+        var.fltVal = std::clamp(quality, 0.1f, 1.0f);
+        props->Write(1, &opt, &var);
+    }
+    if (FAILED(outFrame->Initialize(props.Get())) ||
+        FAILED(outFrame->SetSize(newW, newH)) ||
+        FAILED(outFrame->WriteSource(scaler.Get(), nullptr)) ||
+        FAILED(outFrame->Commit()) ||
+        FAILED(encoder->Commit())) {
+        return jpegBytes;
+    }
+
+    HGLOBAL hg = nullptr;
+    if (FAILED(GetHGlobalFromStream(outStream.Get(), &hg)) || !hg) return jpegBytes;
+    const SIZE_T sz = GlobalSize(hg);
+    const void* ptr = GlobalLock(hg);
+    if (!ptr || sz == 0) {
+        if (ptr) GlobalUnlock(hg);
+        return jpegBytes;
+    }
+    std::vector<uint8_t> scaled(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+    GlobalUnlock(hg);
+    return scaled;
+#else
+    (void)quality;
+    return jpegBytes;
+#endif
 }
 
 bool SleepStateCache::storeSession(uint64_t tabId, bool isPrivate, std::string_view json) {

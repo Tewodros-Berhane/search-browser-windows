@@ -180,6 +180,7 @@ public:
 
     void executeScript(const std::wstring& js,
                        std::function<void(HRESULT hr, const std::wstring& jsonResult)> cb = nullptr);
+    void executeScriptInAllFrames(const std::wstring& js, std::function<void()> onDone = nullptr);
     void queryAnyFrameTrue(const std::wstring& js,
                            std::function<void(bool anyTrue)> cb);
     void capturePreviewJpeg(std::function<void(std::vector<uint8_t> jpegBytes)> cb);

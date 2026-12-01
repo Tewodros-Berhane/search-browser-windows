@@ -89,6 +89,9 @@ public:
 
     static std::filesystem::path defaultFolder();
     static void resetFolderForLaunch(const std::filesystem::path& folder);
+    static std::vector<uint8_t> scaleJpegWidth(const std::vector<uint8_t>& jpegBytes,
+                                               int maxWidthPx,
+                                               float quality = 0.55f);
 
 private:
     std::vector<uint8_t> memoryBytes_;

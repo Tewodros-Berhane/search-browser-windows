@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/TabChromeState.hpp"
 #include "engine/DNSRetry.hpp"
 #include "engine/SleepScheduler.hpp"
 
@@ -106,6 +107,8 @@ public:
     explicit Tab(uint64_t id, bool isPrivate = false);
 
     uint64_t id() const noexcept { return id_; }
+    const std::string& chromeId() const noexcept { return chromeId_; }
+    void setChromeId(std::string_view uuid);
     bool isPrivate() const noexcept { return isPrivate_; }
     bool isPopup() const noexcept { return isPopup_; }
     void setPopup(bool p) noexcept { isPopup_ = p; }
@@ -118,20 +121,44 @@ public:
     const std::optional<std::string>& customName() const noexcept { return customName_; }
     const std::optional<std::string>& pinId() const noexcept { return pinId_; }
     const std::optional<std::string>& pinTitle() const noexcept { return pinTitle_; }
+    const std::optional<std::string>& pinHomeUrl() const noexcept { return pinHomeUrl_; }
+    const std::optional<std::string>& pinLetter() const noexcept { return pinLetter_; }
+    bool isPinned() const noexcept { return pinLetter_.has_value() || pinId_.has_value(); }
+    bool pinListed() const noexcept { return pinListed_; }
+    bool pinEverywhere() const noexcept { return pinEverywhere_; }
+    const std::optional<std::string>& pinFolder() const noexcept { return pinFolder_; }
+    bool pinTitleExplicit() const noexcept { return pinTitleExplicit_; }
     const std::optional<std::string>& groupId() const noexcept { return groupId_; }
+    bool keepsake() const noexcept { return keepsake_; }
+    bool isBench() const noexcept { return bench_; }
+    const std::optional<std::string>& pairId() const noexcept { return pairId_; }
+    bool isPairedOff() const noexcept { return pairedOff_; }
     uint64_t openerTabId() const noexcept { return openerTabId_; }
     uint64_t privateRootId() const noexcept { return privateRootId_; }
 
     void setOpenerTabId(uint64_t openerId) noexcept { openerTabId_ = openerId; }
     void setPrivateRootId(uint64_t rootId) noexcept { privateRootId_ = rootId; }
-    void setCustomName(std::optional<std::string> name);
+    void setCustomName(std::optional<std::string> name, double letGoWallUnix = -1.0);
     void setPin(std::optional<std::string> pinId,
                 std::optional<std::string> pinTitle = std::nullopt,
-                std::optional<std::string> pinHomeUrl = std::nullopt);
-    void setGroupId(std::optional<std::string> groupId);
+                std::optional<std::string> pinHomeUrl = std::nullopt,
+                double letGoWallUnix = -1.0);
+    void setPinLetter(std::optional<std::string> letter, double letGoWallUnix = -1.0);
+    void setPinListed(bool listed) noexcept { pinListed_ = listed; }
+    void setPinEverywhere(bool everywhere) noexcept { pinEverywhere_ = everywhere; }
+    void setPinFolder(std::optional<std::string> folderId);
+    void setPinTitleExplicit(bool explicitTitle) noexcept { pinTitleExplicit_ = explicitTitle; }
+    void clearPinFields(double letGoWallUnix = -1.0);
+    void setGroupId(std::optional<std::string> groupId, double letGoWallUnix = -1.0);
+    void setKeepsake(bool keepsake) noexcept { keepsake_ = keepsake; }
+    void setBench(bool bench) noexcept { bench_ = bench; }
+    void setPair(std::optional<std::string> pairId, bool pairedOff = false);
 
     bool isBlank() const noexcept { return url_.empty() && !internalPage_.has_value(); }
     bool isWeb() const noexcept { return !internalPage_.has_value(); }
+    static bool samePage(std::string_view a, std::string_view b) noexcept;
+    std::string monogram() const;
+    core::ChromeTabRef toChromeRef() const;
 
     /// Concise display label (`Tab.label` in Tab.swift:1041-1050).
     std::string label() const;
@@ -147,8 +174,15 @@ public:
     double loadingProgress() const noexcept { return loadingProgress_; }
     uint64_t documentGeneration() const noexcept { return documentGeneration_; }
     double touchedSeconds() const noexcept { return touchedSeconds_; }
+    double touchedWallUnix() const noexcept { return touchedWallUnix_; }
+    std::optional<double> letGoWallUnix() const noexcept { return letGoWallUnix_; }
+    double leftSinceWallUnix() const noexcept;
+    const std::optional<std::string>& putAwayAt() const noexcept { return putAwayAt_; }
 
     void touch(double nowSeconds) noexcept { touchedSeconds_ = nowSeconds; }
+    void touchWall(double nowUnix) noexcept { touchedWallUnix_ = nowUnix; }
+    void setLetGoWallUnix(std::optional<double> nowUnix) noexcept { letGoWallUnix_ = nowUnix; }
+    void setPutAwayAt(std::optional<std::string> url) { putAwayAt_ = std::move(url); }
     void setLoading(bool loading, double progress = 0.0) noexcept;
     void setPainted(bool painted) noexcept { painted_ = painted; }
     void setStale(bool stale) noexcept { stale_ = stale; }
@@ -157,6 +191,8 @@ public:
     void setFailure(std::optional<std::string> message, std::string_view atUrl = {});
 
     void markSleep(std::shared_ptr<KeptPicture> cover);
+    void rest(std::optional<std::string> atHomeUrl = std::nullopt,
+              std::shared_ptr<KeptPicture> cover = nullptr);
     /// Marks waking transition cleanly; keeps cached `cover()` until page paints.
     void beginWake() noexcept;
     void clearCover() noexcept {
@@ -172,16 +208,25 @@ public:
     void onTitleChanged(std::string_view newTitle);
     void onHistoryChanged(bool canGoBack, bool canGoForward);
 
-    // --- Audio / Muting / Active Capture ---
+    // --- Audio / Muting / Player / Active Capture ---
     bool isMuted() const noexcept { return muted_; }
     void setMuted(bool muted) noexcept { muted_ = muted; }
     bool isPlayingAudio() const noexcept { return playingAudio_; }
     void setPlayingAudio(bool playing) noexcept { playingAudio_ = playing; }
     bool isNoisy() const noexcept { return playingAudio_ && !muted_; }
+    bool isStilled() const noexcept { return stilled_; }
+    void setStilled(bool stilled) noexcept { stilled_ = stilled; }
+    bool isMediaSuspended() const noexcept { return mediaSuspended_; }
+    void setMediaSuspended(bool suspended) noexcept { mediaSuspended_ = suspended; }
+    bool isPausedByMediaKeys() const noexcept { return pausedByMediaKeys_; }
+    void setPausedByMediaKeys(bool paused) noexcept { pausedByMediaKeys_ = paused; }
     bool hasActiveCallCapture() const noexcept { return cameraOrMicActive_; }
     void setActiveCallCapture(bool active) noexcept { cameraOrMicActive_ = active; }
     bool userClickedPlay() const noexcept { return userClickedPlay_; }
     void setUserClickedPlay(bool clicked) noexcept { userClickedPlay_ = clicked; }
+
+    /// Decodes/returns preview JPEG from cached `cover_` without waking, or nullptr if none (`Tab.preview` parity).
+    std::shared_ptr<KeptPicture> cachedPreview() const noexcept { return cover_; }
 
     // --- Zoom & Per-Site Persistence (`zoom.<host>`) ---
     double zoom() const noexcept { return zoom_; }
@@ -223,6 +268,7 @@ public:
     void setDownloading(bool dl) noexcept { downloading_ = dl; }
     void setPendingDialog(bool dlg) noexcept { pendingDialog_ = dlg; }
     void setHasUnsavedDraft(bool draft) noexcept { hasUnsavedDraft_ = draft; }
+    bool hasUnsavedDraft() const noexcept { return hasUnsavedDraft_; }
 
     SleepTabState toSleepState(bool visible,
                                bool shut,
@@ -234,6 +280,7 @@ public:
 
 private:
     uint64_t id_ = 0;
+    std::string chromeId_;
     bool isPrivate_ = false;
     bool isPopup_ = false;
     uint64_t openerTabId_ = 0;
@@ -247,7 +294,16 @@ private:
     std::optional<std::string> pinId_;
     std::optional<std::string> pinTitle_;
     std::optional<std::string> pinHomeUrl_;
+    std::optional<std::string> pinLetter_;
+    bool pinListed_ = false;
+    bool pinEverywhere_ = false;
+    std::optional<std::string> pinFolder_;
+    bool pinTitleExplicit_ = false;
     std::optional<std::string> groupId_;
+    bool keepsake_ = false;
+    bool bench_ = false;
+    std::optional<std::string> pairId_;
+    bool pairedOff_ = false;
 
     bool hasWebView_ = false;
     bool asleep_ = false;
@@ -258,6 +314,9 @@ private:
     double loadingProgress_ = 0.0;
     uint64_t documentGeneration_ = 0;
     double touchedSeconds_ = 0.0;
+    double touchedWallUnix_ = 0.0;
+    std::optional<double> letGoWallUnix_;
+    std::optional<std::string> putAwayAt_;
 
     std::optional<std::string> failure_;
     std::shared_ptr<KeptPicture> cover_;
@@ -265,6 +324,9 @@ private:
 
     bool muted_ = false;
     bool playingAudio_ = false;
+    bool stilled_ = false;
+    bool mediaSuspended_ = false;
+    bool pausedByMediaKeys_ = false;
     bool userClickedPlay_ = false;
     bool cameraOrMicActive_ = false;
     bool notifiesAllowed_ = false;

@@ -119,6 +119,9 @@ double TabManager::nowWallSeconds() const noexcept {
 }
 
 size_t TabManager::insertIndexFor(const NewTabOptions& opts) const {
+    if (opts.insertIndex.has_value()) {
+        return std::min(*opts.insertIndex, tabs_.size());
+    }
     if (prefs_.newTabPlace() == design::NewTabPlace::End) {
         return tabs_.size();
     }
@@ -158,6 +161,9 @@ uint64_t TabManager::newTab(std::string_view url, const NewTabOptions& opts) {
     if (opts.select) {
         selectTab(id);
     } else {
+        if (chromeSink_.onTabOpenedBehind && rawTab->isWeb()) {
+            chromeSink_.onTabOpenedBehind(rawTab->chromeId());
+        }
         const bool isLazy = opts.lazyOverride.value_or(prefs_.lazyTabs());
         if (isLazy && !url.empty() && url != "about:blank") {
             rawTab->markSleep(nullptr);
@@ -180,32 +186,66 @@ uint64_t TabManager::restoreTab(std::string_view url,
                                 const RestoreTabOptions& opts) {
     const uint64_t id = nextTabId_++;
     auto tab = std::make_unique<Tab>(id, opts.isPrivate);
+    if (opts.chromeId && !opts.chromeId->empty()) {
+        tab->setChromeId(*opts.chromeId);
+    }
     tab->setCustomName(opts.customName);
     tab->setPin(opts.pinId, opts.pinTitle, url.empty() ? std::nullopt : std::optional<std::string>(std::string(url)));
+    tab->setPinLetter(opts.pinLetter);
+    tab->setPinListed(opts.pinListed);
+    tab->setPinEverywhere(opts.pinEverywhere);
+    tab->setPinFolder(opts.pinFolder);
+    tab->setPinTitleExplicit(opts.pinTitleExplicit);
     tab->setGroupId(opts.groupId);
+    tab->setMuted(opts.isMuted);
+    tab->setKeepsake(opts.keepsake);
+    tab->setBench(opts.bench);
     if (opts.touchedSeconds > 0.0) {
         tab->touch(opts.touchedSeconds);
     }
+    const double nowUnix = core::History::currentUnixSeconds();
+    const double restoredWall = opts.touchedWallUnix.has_value()
+                                    ? std::min(*opts.touchedWallUnix, nowUnix)
+                                    : nowUnix;
+    tab->touchWall(restoredWall);
+    if (opts.letGoWallUnix.has_value()) {
+        tab->setLetGoWallUnix(std::min(*opts.letGoWallUnix, nowUnix));
+    }
     if (!url.empty() && url != "about:blank") {
-        tab->onNavigationStarted(url);
-        tab->onNavigationCommitted(url);
-        tab->setLoading(false);
-        tab->markSleep(nullptr);
+        if (const auto ip = core::InternalPage::parse(url)) {
+            tab->showInternalPage(InternalPageRef{std::string(ip->kindSlug()), ip->title(), ip->url()}, false);
+            if (!opts.wakeNow) {
+                tab->markSleep(nullptr);
+            }
+        } else {
+            tab->onNavigationStarted(url);
+            tab->onNavigationCommitted(url);
+            tab->setLoading(false);
+            if (!opts.wakeNow) {
+                tab->markSleep(nullptr);
+            }
+        }
     }
     if (!title.empty()) {
         tab->onTitleChanged(title);
     }
-    // Restored tabs start metadata-only (zero WebViewHost created until focused)
-    tabs_.push_back(std::move(tab));
+    // Restored tabs start metadata-only unless wakeNow == true (`testPinReconcileDoesNotWakeTabs`).
+    const size_t idx = opts.insertIndex.has_value() ? std::min(*opts.insertIndex, tabs_.size()) : tabs_.size();
+    tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(idx), std::move(tab));
+    if (opts.wakeNow) {
+        selectTab(id);
+    }
     return id;
 }
 
-bool TabManager::selectTab(uint64_t id, Clock::time_point now) {
+bool TabManager::selectTab(uint64_t id, Clock::time_point now, bool unfoldGroup) {
     Tab* next = findTab(id);
     if (!next) {
         return false;
     }
     if (activeTabId_ == id) {
+        if (chromeSink_.onTabSelected) chromeSink_.onTabSelected(*next, unfoldGroup);
+        if (playerSink_.onSelected) playerSink_.onSelected(id);
         if (!next->hasWebView() && !next->isBlank() && hwnd_) {
             wakeTab(id);
         }
@@ -213,8 +253,12 @@ bool TabManager::selectTab(uint64_t id, Clock::time_point now) {
     }
 
     const double nowSec = steadyNowSeconds(now);
+    const double nowUnix = core::History::currentUnixSeconds();
+    std::optional<std::pair<std::string, bool>> leftInfo;
     if (Tab* prev = activeTab()) {
         prev->touch(nowSec);
+        prev->touchWall(nowUnix);
+        leftInfo = std::make_pair(prev->chromeId(), prev->isWeb());
         if (auto* prevHost = hostFor(prev->id())) {
             prevHost->setVisible(false);
         }
@@ -222,8 +266,19 @@ bool TabManager::selectTab(uint64_t id, Clock::time_point now) {
 
     activeTabId_ = id;
     next->touch(nowSec);
+    next->touchWall(nowUnix);
     mruHistory_.erase(std::remove(mruHistory_.begin(), mruHistory_.end(), id), mruHistory_.end());
     mruHistory_.push_back(id);
+
+    if (leftInfo && chromeSink_.onTabLeft) {
+        chromeSink_.onTabLeft(leftInfo->first, leftInfo->second);
+    }
+    if (chromeSink_.onTabSelected) {
+        chromeSink_.onTabSelected(*next, unfoldGroup);
+    }
+    if (playerSink_.onSelected) {
+        playerSink_.onSelected(id);
+    }
 
     loadTurns_.shown(id, [this](uint64_t tid) { return tid == activeTabId_; }, now);
     next->dnsRetry().onShown(next->failedUrl(), [this](uint64_t tid) { reload(tid); });
@@ -301,8 +356,11 @@ bool TabManager::closeTab(uint64_t id) {
         if (closedGhosts_.size() > 12) closedGhosts_.erase(closedGhosts_.begin());
     }
 
+    const std::string closedChromeId = tabs_[idx]->chromeId();
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
     mruHistory_.erase(std::remove(mruHistory_.begin(), mruHistory_.end(), id), mruHistory_.end());
+    if (chromeSink_.onTabRemoved) chromeSink_.onTabRemoved(closedChromeId);
+    if (playerSink_.onNavigatedOrRested) playerSink_.onNavigatedOrRested(id);
 
     if (closingPrivate && favicons_) {
         const bool anyPrivateLeft = std::any_of(tabs_.begin(), tabs_.end(),
@@ -342,6 +400,33 @@ bool TabManager::closeTab(uint64_t id) {
         selectTab(nextId);
     }
     return true;
+}
+
+void TabManager::pushClosedGhost(ClosedTabGhost ghost) {
+    closedGhosts_.push_back(std::move(ghost));
+    auto countSteps = [&]() -> size_t {
+        size_t steps = 0;
+        std::unordered_set<std::string> seenBatches;
+        for (const auto& g : closedGhosts_) {
+            if (g.batchId.empty()) {
+                ++steps;
+            } else if (seenBatches.insert(g.batchId).second) {
+                ++steps;
+            }
+        }
+        return steps;
+    };
+    while (countSteps() > 12 && !closedGhosts_.empty()) {
+        const std::string oldestBatch = closedGhosts_.front().batchId;
+        if (oldestBatch.empty()) {
+            closedGhosts_.erase(closedGhosts_.begin());
+        } else {
+            closedGhosts_.erase(
+                std::remove_if(closedGhosts_.begin(), closedGhosts_.end(),
+                               [&](const ClosedTabGhost& g) { return g.batchId == oldestBatch; }),
+                closedGhosts_.end());
+        }
+    }
 }
 
 uint64_t TabManager::reopenClosedTab() {
@@ -440,6 +525,7 @@ void TabManager::navigate(uint64_t id, std::string_view url) {
     } else if (hwnd_) {
         wakeTab(id);
     }
+    if (playerSink_.onNavigatedOrRested) playerSink_.onNavigatedOrRested(id);
     notifyTabUpdated(*tab);
 }
 
@@ -507,7 +593,7 @@ bool TabManager::goBack(uint64_t id, bool allowSwipeBackClose) {
         return true;
     }
     if (allowSwipeBackClose && prefs_.swipeBackCloses() && tab->openerTabId() != 0 &&
-        !tab->isPopup() && !tab->pinId().has_value()) {
+        !tab->isPopup() && !tab->isPinned()) {
         const uint64_t opener = tab->openerTabId();
         if (findTab(opener)) {
             mruHistory_.erase(std::remove(mruHistory_.begin(), mruHistory_.end(), opener), mruHistory_.end());
@@ -568,6 +654,7 @@ bool TabManager::toggleMute(uint64_t id) {
     if (auto* host = hostFor(id)) {
         host->setMuted(tab->isMuted());
     }
+    if (playerSink_.onAudioOrMuteChanged) playerSink_.onAudioOrMuteChanged(id, tab->isNoisy());
     notifyTabUpdated(*tab);
     return true;
 }
@@ -665,6 +752,7 @@ void TabManager::detachHost(uint64_t id) {
     }
     if (Tab* t = findTab(id)) {
         t->setHasWebView(false);
+        t->setActiveCallCapture(false);
     }
 }
 
@@ -681,6 +769,7 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         t->onNavigationStarted(url);
         t->dnsRetry().going(url, "GET", false);
         loadTurns_.notifyLoadingChanged(tabId, true, [this](uint64_t tid) { return tid == activeTabId_; });
+        if (playerSink_.onNavigatedOrRested) playerSink_.onNavigatedOrRested(tabId);
         notifyTabUpdated(*t);
     };
 
@@ -779,6 +868,7 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         Tab* t = findTab(tabId);
         if (!t) return;
         t->setPlayingAudio(playing);
+        if (playerSink_.onAudioOrMuteChanged) playerSink_.onAudioOrMuteChanged(tabId, t->isNoisy());
         notifyTabUpdated(*t);
     };
 
@@ -787,6 +877,7 @@ void TabManager::wireHostCallbacks(uint64_t tabId, WebViewHost& host) {
         Tab* t = findTab(tabId);
         if (!t) return;
         t->setMuted(muted);
+        if (playerSink_.onAudioOrMuteChanged) playerSink_.onAudioOrMuteChanged(tabId, t->isNoisy());
         notifyTabUpdated(*t);
     };
 
@@ -1139,10 +1230,10 @@ void TabManager::sleepTabNow(uint64_t id, const std::vector<uint8_t>& coverJpeg)
         for (uint32_t pid : host->rendererProcessPids()) {
             watchdog_.watch(pid, false);
         }
-        host->trySuspend();
     }
     detachHost(id);
     tab->markSleep(std::move(cover));
+    if (playerSink_.onNavigatedOrRested) playerSink_.onNavigatedOrRested(id);
     notifyTabUpdated(*tab);
 }
 
@@ -1308,6 +1399,207 @@ Tab* TabManager::findTab(uint64_t id) noexcept {
         if (t && t->id() == id) return t.get();
     }
     return nullptr;
+}
+
+const Tab* TabManager::findTabByChromeId(std::string_view chromeId) const noexcept {
+    for (const auto& t : tabs_) {
+        if (t && t->chromeId() == chromeId) return t.get();
+    }
+    return nullptr;
+}
+
+Tab* TabManager::findTabByChromeId(std::string_view chromeId) noexcept {
+    for (const auto& t : tabs_) {
+        if (t && t->chromeId() == chromeId) return t.get();
+    }
+    return nullptr;
+}
+
+bool TabManager::isTabOnScreen(uint64_t id) const noexcept {
+    return id != 0 && id == activeTabId_;
+}
+
+bool TabManager::restTab(uint64_t id, std::optional<std::string> atHomeUrl) {
+    Tab* tab = findTab(id);
+    if (!tab) return false;
+    // Do not mark a blank tab without a home URL asleep (`Tab.rest` in Tab.swift:1816).
+    if (tab->url().empty() && (!atHomeUrl.has_value() || atHomeUrl->empty())) {
+        return false;
+    }
+    if (const auto* host = hostFor(id)) {
+        for (uint32_t pid : host->rendererProcessPids()) {
+            watchdog_.watch(pid, false);
+        }
+    }
+    detachHost(id);
+    loadTurns_.cancel(id, [this](uint64_t tid) { return tid == activeTabId_; });
+    wakeVerifyDeadlines_.erase(id);
+    coverFailsafeDeadlines_.erase(id);
+    sleepInFlight_.erase(id);
+    sleepQueue_.erase(std::remove(sleepQueue_.begin(), sleepQueue_.end(), id), sleepQueue_.end());
+    if (sleepSeqTabId_ == id) sleepSeqTabId_ = 0;
+    tab->rest(std::move(atHomeUrl));
+    if (playerSink_.onNavigatedOrRested) playerSink_.onNavigatedOrRested(id);
+    notifyTabUpdated(*tab);
+    return true;
+}
+
+bool TabManager::removeTabRow(uint64_t id, bool notifyEmpty) {
+    const auto idxOpt = indexOf(id);
+    if (!idxOpt.has_value()) return false;
+    const size_t idx = *idxOpt;
+    if (const auto* host = hostFor(id)) {
+        for (uint32_t pid : host->rendererProcessPids()) {
+            watchdog_.watch(pid, false);
+        }
+    }
+    detachHost(id);
+    loadTurns_.cancel(id, [this](uint64_t tid) { return tid == activeTabId_; });
+    wakeVerifyDeadlines_.erase(id);
+    coverFailsafeDeadlines_.erase(id);
+    sleepInFlight_.erase(id);
+    sleepQueue_.erase(std::remove(sleepQueue_.begin(), sleepQueue_.end(), id), sleepQueue_.end());
+    if (sleepSeqTabId_ == id) sleepSeqTabId_ = 0;
+
+    const bool closingPrivate = tabs_[idx]->isPrivate();
+    if (activeTabId_ == id) activeTabId_ = 0;
+    const std::string closedChromeId = tabs_[idx]->chromeId();
+    tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
+    mruHistory_.erase(std::remove(mruHistory_.begin(), mruHistory_.end(), id), mruHistory_.end());
+    if (chromeSink_.onTabRemoved) chromeSink_.onTabRemoved(closedChromeId);
+    if (playerSink_.onNavigatedOrRested) playerSink_.onNavigatedOrRested(id);
+
+    if (closingPrivate && favicons_) {
+        const bool anyPrivateLeft = std::any_of(tabs_.begin(), tabs_.end(),
+                                                [](const auto& t) { return t && t->isPrivate(); });
+        if (!anyPrivateLeft) favicons_->forgetShy();
+    }
+
+    std::unordered_set<uint64_t> openIds;
+    openIds.reserve(tabs_.size());
+    for (const auto& t : tabs_) openIds.insert(t->id());
+    sleepCache_.pruneClosedTabs(openIds);
+
+    if (tabs_.empty() && notifyEmpty) {
+        emitLastTabClosedEmpty();
+    }
+    return true;
+}
+
+uint64_t TabManager::replaceTabWithBlank(size_t index, bool select) {
+    if (index >= tabs_.size()) return 0;
+    const uint64_t oldId = tabs_[index]->id();
+    const bool isPriv = tabs_[index]->isPrivate();
+    const bool wasActive = (activeTabId_ == oldId);
+    removeTabRow(oldId, false);
+    const uint64_t newId = nextTabId_++;
+    auto blank = std::make_unique<Tab>(newId, isPriv);
+    blank->touch(nowWallSeconds());
+    const size_t at = std::min(index, tabs_.size());
+    tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(at), std::move(blank));
+    if (select || wasActive) {
+        selectTab(newId);
+    }
+    return newId;
+}
+
+void TabManager::reorderTabs(const std::vector<uint64_t>& orderedIds) {
+    std::unordered_map<uint64_t, std::unique_ptr<Tab>> pool;
+    pool.reserve(tabs_.size());
+    for (auto& t : tabs_) {
+        if (t) pool[t->id()] = std::move(t);
+    }
+    std::vector<std::unique_ptr<Tab>> next;
+    next.reserve(pool.size());
+    for (uint64_t id : orderedIds) {
+        auto it = pool.find(id);
+        if (it != pool.end() && it->second) {
+            next.push_back(std::move(it->second));
+            pool.erase(it);
+        }
+    }
+    for (auto& [_, rem] : pool) {
+        if (rem) next.push_back(std::move(rem));
+    }
+    tabs_ = std::move(next);
+}
+
+bool TabManager::moveTabToIndex(uint64_t id, size_t targetIndex) {
+    const auto idxOpt = indexOf(id);
+    if (!idxOpt.has_value()) return false;
+    const size_t from = *idxOpt;
+    const size_t clamped = std::min(targetIndex, tabs_.empty() ? 0 : tabs_.size() - 1);
+    if (from == clamped) return false;
+    auto item = std::move(tabs_[from]);
+    tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(from));
+    tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(std::min(clamped, tabs_.size())), std::move(item));
+    return true;
+}
+
+void TabManager::checkUnsavedDraftAsync(uint64_t id, std::function<void(bool hasUnsaved)> cb) {
+    const Tab* tab = findTab(id);
+    if (!tab) {
+        if (cb) cb(false);
+        return;
+    }
+    if (tab->hasUnsavedDraft()) {
+        if (cb) cb(true);
+        return;
+    }
+    if (hwnd_) {
+        if (WebViewHost* host = hostFor(id); host && host->isReady()) {
+            auto life = alive_;
+            host->queryAnyFrameTrue(
+                utf8ToWide(PageDrafts::queryUnsavedExpression()),
+                [this, life, id, cb = std::move(cb)](bool hasDraft) {
+                    if (!*life) return;
+                    if (Tab* t = findTab(id); t && hasDraft) {
+                        t->setHasUnsavedDraft(true);
+                    }
+                    if (cb) cb(hasDraft);
+                });
+            return;
+        }
+    }
+    if (cb) cb(false);
+}
+
+void TabManager::captureTabPreview(uint64_t id,
+                                   std::function<void(std::shared_ptr<KeptPicture>)> cb,
+                                   int maxWidthPx) {
+    const Tab* tab = findTab(id);
+    if (!tab) {
+        if (cb) cb(nullptr);
+        return;
+    }
+    // Never wake a sleeping/metadata-only tab just to produce a preview (`Tab.preview` parity).
+    if (tab->isAsleep() || !tab->hasWebView() || !hwnd_) {
+        auto cached = tab->cachedPreview();
+        if (!cached || maxWidthPx <= 0) {
+            if (cb) cb(std::move(cached));
+            return;
+        }
+        auto scaled = KeptPicture::scaleJpegWidth(cached->bytes(), maxWidthPx, 0.55f);
+        if (cb) cb(std::make_shared<KeptPicture>(scaled, true));
+        return;
+    }
+    if (WebViewHost* host = hostFor(id); host && host->isReady()) {
+        auto life = alive_;
+        host->capturePreviewJpeg([life, maxWidthPx, cb = std::move(cb)](std::vector<uint8_t> jpeg) {
+            if (!*life) return;
+            if (jpeg.empty()) {
+                if (cb) cb(nullptr);
+                return;
+            }
+            if (maxWidthPx > 0) {
+                jpeg = KeptPicture::scaleJpegWidth(jpeg, maxWidthPx, 0.55f);
+            }
+            // Live previews stay strictly in RAM (`inMemoryOnly = true`, matching `TabSwitcher.swift:316`).
+            if (cb) cb(std::make_shared<KeptPicture>(jpeg, true));
+        });
+        return;
+    }
+    if (cb) cb(tab->cachedPreview());
 }
 
 const Tab* TabManager::findTab(uint64_t id) const noexcept {

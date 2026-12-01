@@ -1,5 +1,7 @@
 #include "engine/Tab.hpp"
+#include "core/History.hpp"
 #include "core/PrefsStore.hpp"
+#include "core/TabSessionCodec.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -89,19 +91,137 @@ void CrashCount::reset() noexcept {
 }
 
 Tab::Tab(uint64_t id, bool isPrivate)
-    : id_(id), isPrivate_(isPrivate), privateRootId_(isPrivate ? id : 0), dnsRetry_(id) {}
+    : id_(id),
+      chromeId_(core::TabSessionCodec::newUuid()),
+      isPrivate_(isPrivate),
+      privateRootId_(isPrivate ? id : 0),
+      touchedWallUnix_(core::History::currentUnixSeconds()),
+      dnsRetry_(id) {}
 
-void Tab::setCustomName(std::optional<std::string> name) { customName_ = std::move(name); }
+void Tab::setChromeId(std::string_view uuid) {
+    if (const auto norm = models::normalizeUuid(uuid); norm && !norm->empty()) {
+        chromeId_ = *norm;
+    }
+}
+
+void Tab::setCustomName(std::optional<std::string> name, double letGoWallUnix) {
+    const bool hadName = customName_.has_value() && !customName_->empty();
+    if (name && name->empty()) name.reset();
+    customName_ = std::move(name);
+    if (hadName && !customName_.has_value()) {
+        letGoWallUnix_ = (letGoWallUnix >= 0.0) ? letGoWallUnix : core::History::currentUnixSeconds();
+    }
+}
 
 void Tab::setPin(std::optional<std::string> pinId,
                  std::optional<std::string> pinTitle,
-                 std::optional<std::string> pinHomeUrl) {
+                 std::optional<std::string> pinHomeUrl,
+                 double letGoWallUnix) {
+    const bool wasPinned = isPinned();
     pinId_ = std::move(pinId);
     pinTitle_ = std::move(pinTitle);
     pinHomeUrl_ = std::move(pinHomeUrl);
+    if (wasPinned && !isPinned()) {
+        letGoWallUnix_ = (letGoWallUnix >= 0.0) ? letGoWallUnix : core::History::currentUnixSeconds();
+    }
 }
 
-void Tab::setGroupId(std::optional<std::string> groupId) { groupId_ = std::move(groupId); }
+void Tab::setPinLetter(std::optional<std::string> letter, double letGoWallUnix) {
+    const bool wasPinned = isPinned();
+    pinLetter_ = std::move(letter);
+    if (wasPinned && !isPinned()) {
+        letGoWallUnix_ = (letGoWallUnix >= 0.0) ? letGoWallUnix : core::History::currentUnixSeconds();
+    }
+}
+
+void Tab::setPinFolder(std::optional<std::string> folderId) {
+    if (folderId && folderId->empty()) folderId.reset();
+    if (folderId) {
+        if (const auto norm = models::normalizeUuid(*folderId); norm && !norm->empty()) {
+            folderId = *norm;
+        }
+    }
+    pinFolder_ = std::move(folderId);
+}
+
+void Tab::clearPinFields(double letGoWallUnix) {
+    const bool wasPinned = isPinned();
+    pinLetter_.reset();
+    pinListed_ = false;
+    pinEverywhere_ = false;
+    pinFolder_.reset();
+    pinHomeUrl_.reset();
+    pinId_.reset();
+    pinTitle_.reset();
+    pinTitleExplicit_ = false;
+    if (wasPinned) {
+        letGoWallUnix_ = (letGoWallUnix >= 0.0) ? letGoWallUnix : core::History::currentUnixSeconds();
+    }
+}
+
+void Tab::setGroupId(std::optional<std::string> groupId, double letGoWallUnix) {
+    const bool hadGroup = groupId_.has_value();
+    if (groupId && groupId->empty()) groupId.reset();
+    if (groupId) {
+        if (const auto norm = models::normalizeUuid(*groupId); norm && !norm->empty()) {
+            groupId = *norm;
+        }
+    }
+    groupId_ = std::move(groupId);
+    if (hadGroup && !groupId_.has_value()) {
+        letGoWallUnix_ = (letGoWallUnix >= 0.0) ? letGoWallUnix : core::History::currentUnixSeconds();
+    }
+}
+
+void Tab::setPair(std::optional<std::string> pairId, bool pairedOff) {
+    pairId_ = std::move(pairId);
+    pairedOff_ = pairedOff;
+}
+
+bool Tab::samePage(std::string_view a, std::string_view b) noexcept {
+    while (!a.empty() && a.back() == '/') a.remove_suffix(1);
+    while (!b.empty() && b.back() == '/') b.remove_suffix(1);
+    return a == b;
+}
+
+std::string Tab::monogram() const {
+    const std::string host = DNSRetryPolicy::parseUrl(url_).hostLower;
+    const std::string stripped = stripWww(host);
+    auto pick = [](std::string_view sv) -> std::string {
+        for (unsigned char ch : sv) {
+            if (std::isalnum(ch)) {
+                return std::string(1, static_cast<char>(std::toupper(ch)));
+            }
+        }
+        return {};
+    };
+    if (!stripped.empty()) {
+        if (auto c = pick(stripped); !c.empty()) return c;
+    }
+    if (auto c = pick(label()); !c.empty()) return c;
+    return "?";
+}
+
+core::ChromeTabRef Tab::toChromeRef() const {
+    core::ChromeTabRef ref;
+    ref.id = chromeId_;
+    ref.pin = pinLetter_ ? pinLetter_ : (pinId_ ? std::optional<std::string>("?") : std::nullopt);
+    ref.pinFolder = pinFolder_;
+    ref.groupID = groupId_;
+    ref.listed = pinListed_;
+    ref.title = label();
+    ref.asleep = asleep_;
+    ref.privateTab = isPrivate_;
+    ref.bench = bench_;
+    ref.touchedApple = core::TabSessionCodec::appleFromUnix(touchedWallUnix_);
+    ref.pairId = pairId_;
+    ref.pairedOff = pairedOff_;
+    return ref;
+}
+
+double Tab::leftSinceWallUnix() const noexcept {
+    return letGoWallUnix_.has_value() ? std::max(touchedWallUnix_, *letGoWallUnix_) : touchedWallUnix_;
+}
 
 std::string Tab::label() const {
     if (customName_.has_value() && !customName_->empty()) {
@@ -110,8 +230,8 @@ std::string Tab::label() const {
     if (internalPage_.has_value()) {
         return internalPage_->title;
     }
-    if (pinId_.has_value() && asleep_ && pinTitle_.has_value() && !pinTitle_->empty() &&
-        (!pinHomeUrl_.has_value() || pinHomeUrl_->empty() || url_ == *pinHomeUrl_)) {
+    if (isPinned() && asleep_ && pinTitle_.has_value() && !pinTitle_->empty() &&
+        (!pinHomeUrl_.has_value() || pinHomeUrl_->empty() || samePage(url_, *pinHomeUrl_))) {
         return *pinTitle_;
     }
     if (isPopup_) {
@@ -151,11 +271,30 @@ void Tab::markSleep(std::shared_ptr<KeptPicture> cover) {
     loading_ = false;
     painted_ = false;
     playingAudio_ = false;
+    stilled_ = false;
+    mediaSuspended_ = false;
+    pausedByMediaKeys_ = false;
     cameraOrMicActive_ = false;
     hasUnsavedDraft_ = false;
     userClickedPlay_ = false;
     cover_ = std::move(cover);
     ++coverVersion_;
+}
+
+void Tab::rest(std::optional<std::string> atHomeUrl, std::shared_ptr<KeptPicture> cover) {
+    markSleep(std::move(cover));
+    stale_ = false;
+    readingProgress_ = 0.0;
+    failure_.reset();
+    failedUrl_.clear();
+    dead_ = false;
+    if (atHomeUrl.has_value() && !atHomeUrl->empty() && !samePage(*atHomeUrl, url_)) {
+        url_ = *atHomeUrl;
+        committedUrl_ = *atHomeUrl;
+        const auto host = DNSRetryPolicy::parseUrl(*atHomeUrl).hostLower;
+        title_ = (pinTitle_.has_value() && !pinTitle_->empty()) ? *pinTitle_ : stripWww(host);
+        ++documentGeneration_;
+    }
 }
 
 void Tab::beginWake() noexcept {
@@ -171,6 +310,13 @@ void Tab::onNavigationStarted(std::string_view targetUrl) {
         cover_.reset();
         ++coverVersion_;
     }
+    if (putAwayAt_.has_value() && !samePage(*putAwayAt_, url_)) {
+        putAwayAt_.reset();
+    }
+    cameraOrMicActive_ = false;
+    stilled_ = false;
+    mediaSuspended_ = false;
+    pausedByMediaKeys_ = false;
     if (internalPage_.has_value()) {
         behind_ = std::move(internalPage_);
         internalPage_.reset();
@@ -354,7 +500,7 @@ SleepTabState Tab::toSleepState(bool visible,
     s.touchedSeconds = touchedSeconds_;
     s.visible = visible;
     s.shut = shut;
-    s.pinned = pinId_.has_value();
+    s.pinned = isPinned();
     s.inParkedSpace = inParkedSpace;
     s.notifiesAllowed = notifiesAllowed_;
     s.bench = bench;

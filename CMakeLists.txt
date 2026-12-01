@@ -38,8 +38,11 @@ endif()
 add_library(search_core STATIC
     src/core/Address.cpp
     src/core/AddressCommands.cpp
+    src/core/Archive.cpp
+    src/core/AtRest.cpp
     src/core/Bookmarks.cpp
     src/core/Engine.cpp
+    src/core/Feed.cpp
     src/core/FileWatcher.cpp
     src/core/Fuzzy.cpp
     src/core/History.cpp
@@ -47,10 +50,16 @@ add_library(search_core STATIC
     src/core/InstallState.cpp
     src/core/InternalPages.cpp
     src/core/Motion.cpp
+    src/core/PinFolders.cpp
+    src/core/Pins.cpp
+    src/core/PinTree.cpp
     src/core/Preferences.cpp
     src/core/PrefsStore.cpp
     src/core/SettingsIndex.cpp
     src/core/Store.cpp
+    src/core/TabChromeState.cpp
+    src/core/TabSessionCodec.cpp
+    src/core/TabSwitcher.cpp
 )
 target_include_directories(search_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(search_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -77,6 +86,9 @@ add_library(search_ui_base STATIC
     src/ui/GlassBackdrop.cpp
     src/ui/PopoverSide.cpp
     src/ui/ScrollbarsPolicy.cpp
+    src/ui/SidebarFold.cpp
+    src/ui/TabChromeLayout.cpp
+    src/ui/TabHighlight.cpp
     src/ui/WindowFrame.cpp
     src/ui/WindowTitle.cpp
 )
@@ -96,23 +108,36 @@ endif()
 add_library(search_engine STATIC
     src/engine/DNSRetry.cpp
     src/engine/FaviconStore.cpp
+    src/engine/FeedXmlReader.cpp
+    src/engine/LiveFolders.cpp
     src/engine/LoadTurns.cpp
     src/engine/OmniboxController.cpp
+    src/engine/PlayerController.cpp
     src/engine/ProcessWatchdog.cpp
     src/engine/SleepScheduler.cpp
     src/engine/Tab.cpp
+    src/engine/TabChromeController.cpp
     src/engine/TabManager.cpp
     src/engine/WebViewHost.cpp
+    src/ui/ArchiveView.cpp
+    src/ui/AtRestLine.cpp
     src/ui/BookmarksBar.cpp
     src/ui/HomeView.cpp
     src/ui/InternalPageView.cpp
     src/ui/OmniboxOverlay.cpp
     src/ui/PageStage.cpp
+    src/ui/PinOverlays.cpp
+    src/ui/PlayerView.cpp
+    src/ui/SidebarView.cpp
+    src/ui/TabChromeMenus.cpp
+    src/ui/TabGroupView.cpp
+    src/ui/TabStripView.cpp
+    src/ui/TabSwitcherView.cpp
     src/ui/TextFieldKit.cpp
 )
 target_link_libraries(search_engine PUBLIC search_core search_ui_base)
 if(WIN32)
-    target_link_libraries(search_engine PUBLIC iphlpapi ws2_32 ole32 shlwapi d2d1 dwrite windowscodecs bcrypt winhttp)
+    target_link_libraries(search_engine PUBLIC iphlpapi ws2_32 ole32 shlwapi xmllite d2d1 dwrite windowscodecs bcrypt winhttp)
     if(SEARCH_HAS_WEBVIEW2)
         target_compile_definitions(search_engine PUBLIC SEARCH_HAS_WEBVIEW2=1)
         target_include_directories(search_engine PUBLIC "${SEARCH_WEBVIEW2_DIR}/build/native/include")
@@ -219,4 +244,13 @@ if(SEARCH_ENABLE_TESTS)
         target_compile_options(g4_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME G4Tests COMMAND g4_tests)
+
+    add_executable(g5_tests tests/G5Tests.cpp)
+    target_link_libraries(g5_tests PRIVATE search_core search_engine)
+    if(MSVC)
+        target_compile_options(g5_tests PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
+    else()
+        target_compile_options(g5_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME G5Tests COMMAND g5_tests)
 endif()

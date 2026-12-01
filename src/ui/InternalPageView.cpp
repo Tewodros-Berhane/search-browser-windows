@@ -74,6 +74,9 @@ bool InternalPageView::wantsIBeamCursor(float xDip, float yDip) const noexcept {
 }
 
 bool InternalPageView::wantsHandCursor(float xDip, float yDip) const noexcept {
+    if (currentKind_ == core::InternalPageKind::Archive && archiveView_.wantsHandCursor(xDip, yDip)) {
+        return true;
+    }
     for (size_t i = hits_.size(); i-- > 0;) {
         if (pointInRect(xDip, yDip, hits_[i].rect)) {
             return hits_[i].kind != HitItem::Kind::HuntBox;
@@ -112,11 +115,12 @@ void InternalPageView::render(ID2D1DeviceContext* ctx,
                               const core::Bookmarks& bookmarks,
                               const core::Preferences& prefs,
                               const engine::FaviconStore* favicons,
-                              bool isDark) {
+                              bool isDark,
+                              const core::Archive* archive) {
+    currentKind_ = page.kind;
     if (!ctx || !dwrite) return;
     hits_.clear();
     lastHuntRect_ = D2D1::RectF();
-    (void)prefs;
 
     const design::RGBA ground = design::Palette::ground.resolve(isDark);
     const design::RGBA ink = design::Palette::ink.resolve(isDark);
@@ -459,6 +463,11 @@ void InternalPageView::render(ID2D1DeviceContext* ctx,
                 y += rowHeight;
             }
         }
+    } else if (page.kind == core::InternalPageKind::Archive) {
+        drawHuntBar(L"Search the tabs Search closed");
+        const auto& archLayout = archiveView_.computeLayout(colL, colR, y, queryCache_, archive, prefs);
+        archiveView_.render(ctx, dwrite, brush.Get(), prefs, favicons, isDark);
+        y = archLayout.bottomY;
     } else if (page.kind == core::InternalPageKind::Settings) {
         drawHuntBar(L"Search settings");
         const auto found = queryCache_.empty() ? std::vector<const settings::SettingsItem*>{}
@@ -502,6 +511,10 @@ bool InternalPageView::onMouseMove(float xDip, float yDip) {
     if (huntField_.onMouseMove(xDip)) {
         return true;
     }
+    bool archiveChanged = false;
+    if (currentKind_ == core::InternalPageKind::Archive) {
+        archiveChanged = archiveView_.onMouseMove(xDip, yDip);
+    }
     int next = -1;
     // Iterate reverse so nested small buttons (e.g. Remove inside Row) win hit test!
     for (size_t i = hits_.size(); i-- > 0;) {
@@ -514,7 +527,7 @@ bool InternalPageView::onMouseMove(float xDip, float yDip) {
         hoveredHitIndex_ = next;
         return true;
     }
-    return false;
+    return archiveChanged;
 }
 
 bool InternalPageView::onLeftClick(float xDip,
@@ -524,8 +537,9 @@ bool InternalPageView::onLeftClick(float xDip,
                                    core::History& history,
                                    core::Bookmarks& bookmarks,
                                    const Callbacks& cb,
-                                   bool doubleClick) {
-    (void)page;
+                                   bool doubleClick,
+                                   core::Archive* archive) {
+    currentKind_ = page.kind;
     for (size_t i = hits_.size(); i-- > 0;) {
         const auto& h = hits_[i];
         if (!pointInRect(xDip, yDip, h.rect)) continue;
@@ -582,6 +596,16 @@ bool InternalPageView::onLeftClick(float xDip,
         case HitItem::Kind::ImportBookmarks:
             huntField_.setFocused(false);
             if (cb.onRequestImportBookmarks) cb.onRequestImportBookmarks();
+            return true;
+        }
+    }
+    if (page.kind == core::InternalPageKind::Archive) {
+        ArchiveView::Callbacks archCb;
+        archCb.onReopenUrl = cb.onOpenUrl;
+        archiveView_.setCallbacks(std::move(archCb));
+        if (archiveView_.onLeftClick(xDip, yDip, ctrlHeld, archive)) {
+            huntField_.setFocused(false);
+            if (cb.onInvalidate) cb.onInvalidate();
             return true;
         }
     }

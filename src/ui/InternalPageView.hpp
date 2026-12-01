@@ -1,11 +1,13 @@
 #pragma once
 
+#include "core/Archive.hpp"
 #include "core/Bookmarks.hpp"
 #include "core/History.hpp"
 #include "core/InternalPages.hpp"
 #include "core/Preferences.hpp"
 #include "core/SettingsIndex.hpp"
 #include "engine/FaviconStore.hpp"
+#include "ui/ArchiveView.hpp"
 #include "ui/TextFieldKit.hpp"
 #include "engine/TabManager.hpp"
 
@@ -51,10 +53,15 @@ public:
                 const core::Bookmarks& bookmarks,
                 const core::Preferences& prefs,
                 const engine::FaviconStore* favicons,
-                bool isDark);
+                bool isDark,
+                const core::Archive* archive = nullptr);
 
     bool onMouseMove(float xDip, float yDip);
-    void clearHover() noexcept { hoveredHitIndex_ = -1; huntField_.clearDrag(); }
+    void clearHover() noexcept {
+        hoveredHitIndex_ = -1;
+        huntField_.clearDrag();
+        archiveView_.clearHover();
+    }
     bool tick(double dtSeconds, bool reducedMotion);
     bool needsTick() const noexcept { return huntField_.needsTick(); }
     void unfocusHunt() noexcept { huntField_.setFocused(false); }
@@ -65,7 +72,11 @@ public:
                      core::History& history,
                      core::Bookmarks& bookmarks,
                      const Callbacks& cb,
-                     bool doubleClick = false);
+                     bool doubleClick = false,
+                     core::Archive* archive = nullptr);
+
+    ArchiveView& archiveView() noexcept { return archiveView_; }
+    const ArchiveView& archiveView() const noexcept { return archiveView_; }
     bool onLeftUp() noexcept { return huntField_.onLeftUp(); }
     bool onRightClick(HWND hwnd, float xDip, float yDip, float dpiScale, const Callbacks& cb);
     bool onMouseWheel(int wheelDelta, const D2D1_RECT_F& stageDip);
@@ -114,6 +125,7 @@ private:
     int hoveredHitIndex_ = -1;
     std::unordered_set<std::string> expandedFolderIds_;
     std::vector<HitItem> hits_;
+    ArchiveView archiveView_;
 
     ID2D1DeviceContext* cachedCtx_ = nullptr;
     std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID2D1Bitmap>> faviconCache_;

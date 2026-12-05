@@ -1,8 +1,11 @@
 #include "ui/MainWindow.hpp"
 #include "core/Address.hpp"
+#include "core/AtRest.hpp"
 #include "core/Fuzzy.hpp"
 #include "core/InternalPages.hpp"
+#include "core/PinTree.hpp"
 #include "core/Store.hpp"
+#include "core/TabChromeState.hpp"
 
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -96,7 +99,14 @@ MainWindow::~MainWindow() {
         KillTimer(hwnd_, kEngineTickTimerId);
     }
     omniboxCtrl_.reset();
+    if (liveFolders_) liveFolders_->stop();
+    liveFolders_.reset();
+    playerCtrl_.reset();
+    tabChrome_.reset();
     tabManager_.reset();
+    if (archive_) archive_->save(true);
+    if (pinFolders_) pinFolders_->save(true);
+    if (pins_) pins_->save(true);
     if (favicons_) favicons_->flush();
     if (siteSearch_) siteSearch_->flush();
     if (bookmarks_) bookmarks_->flush();
@@ -237,10 +247,62 @@ bool MainWindow::create(HINSTANCE instance,
         core::Store::file(core::Bookmarks::storageFileName(models::Profile::personalID)),
         &prefs_->store());
     siteSearch_ = std::make_unique<core::SiteSearch>(core::Store::file(L"search-sites.json"));
+    pins_ = std::make_unique<core::Pins>(core::Store::file(core::Pins::storageFileName));
+    pinFolders_ = std::make_unique<core::PinFolders>(core::Store::file(core::PinFolders::storageFileName));
+    archive_ = std::make_unique<core::Archive>(core::Store::file(core::Archive::storageFileName(models::Profile::personalID)));
     favicons_ = std::make_unique<engine::FaviconStore>(core::Store::folder() / L"icons");
 
     tabManager_->setDataStores(history_.get(), bookmarks_.get(), siteSearch_.get(), favicons_.get());
     tabManager_->setDarkUi(effectiveDark());
+
+    tabChrome_ = std::make_unique<engine::TabChromeController>(
+        *tabManager_, *prefs_, pins_.get(), pinFolders_.get(), archive_.get());
+    tabChrome_->setSpace(activeSpaceId_, models::Profile::personalID);
+    {
+        engine::TabChromeController::ParkedSpaceHooks hooks;
+        hooks.onRequestEditPinLetter = [this](uint64_t tid) {
+            if (!tabManager_) return;
+            const auto* t = tabManager_->findTab(tid);
+            if (!t) return;
+            if (effectiveSidebarMode() && sidebarOpen_) {
+                sidebarView_.beginEditPinLetter(tid, t->pinLetter().value_or(""));
+                if (hwnd_) SetFocus(hwnd_);
+                ensureAnimTimer();
+                renderFrame();
+            }
+        };
+        tabChrome_->setHooks(std::move(hooks));
+    }
+    pins_->setOnChanged([this]() {
+        enqueueUiTask([this]() {
+            if (tabChrome_) tabChrome_->reconcilePins();
+            renderFrame();
+        });
+    });
+    pinFolders_->setOnChanged([this]() {
+        enqueueUiTask([this]() { renderFrame(); });
+    });
+
+    liveFolders_ = std::make_unique<engine::LiveFolders>(
+        *prefs_, *pinFolders_, [this](std::function<void()> fn) { enqueueUiTask(std::move(fn)); });
+
+    playerCtrl_ = std::make_unique<engine::PlayerController>(*tabManager_, *prefs_);
+    {
+        engine::PlayerController::MediaBackend mediaBackend;
+        mediaBackend.runInAllFrames = [this](uint64_t tid, const std::wstring& js, std::function<void()> onDone) {
+            if (tabManager_) {
+                if (auto* host = tabManager_->hostFor(tid)) {
+                    host->executeScriptInAllFrames(js, std::move(onDone));
+                    return;
+                }
+            }
+            if (onDone) onDone();
+        };
+        playerCtrl_->setBackend(std::move(mediaBackend));
+        playerCtrl_->setOnChanged([this]() {
+            enqueueUiTask([this]() { renderFrame(); });
+        });
+    }
 
     omniboxCtrl_ = std::make_unique<engine::OmniboxController>(
         *prefs_, *tabManager_, history_.get(), bookmarks_.get(), siteSearch_.get());
@@ -250,6 +312,8 @@ bool MainWindow::create(HINSTANCE instance,
     omniboxCtrl_->setOnAsyncUpdated([this]() {
         renderFrame();
     });
+
+    wireChromeCallbacks();
 
     bookmarks_->setChangedCallback([this]() {
         enqueueUiTask([this]() { renderFrame(); });
@@ -289,13 +353,13 @@ bool MainWindow::create(HINSTANCE instance,
     tmCb.onTabUpdated = [this](const engine::Tab& tab) {
         if (tabManager_ && tab.id() == tabManager_->activeTabId()) {
             pageStage_.onTabChanged(&tab);
-            if (pageStage_.needsTick()) {
-                ensureAnimTimer();
-            }
             pageStage_.syncLayout(*tabManager_, lastCardBoundsPx_);
             syncWindowTitleSoon();
-            renderFrame();
         }
+        if (tab.isLoading() || pageStage_.needsTick()) {
+            ensureAnimTimer();
+        }
+        renderFrame();
     };
     tmCb.onPageFullScreenChanged = [this](bool fs) {
         fullScreen_.setPageFullScreen(fs);
@@ -315,7 +379,18 @@ bool MainWindow::create(HINSTANCE instance,
         const bool isDown = (keyEventKind == 0 || keyEventKind == 2);
         const bool isUp = (keyEventKind == 1 || keyEventKind == 3);
         const bool isRepeat = (lp & (static_cast<INT>(1) << 30)) != 0;
-        if (isDown && handleShortcutKey(vk, isRepeat)) {
+        if (isUp && vk == VK_CONTROL) {
+            const bool hadHints = ctrlHeld_;
+            ctrlHeld_ = false;
+            if (tabChrome_ && tabChrome_->switcher().isActive()) {
+                commitTabSwitcher();
+                return true;
+            }
+            if (hadHints && prefs_ && prefs_->showsTabShortcuts()) {
+                renderFrame();
+            }
+        }
+        if (isDown && handleShortcutKey(vk, isRepeat, true)) {
             return true;
         }
         if (isUp && vk == VK_ESCAPE && fullScreen_.handleEscapeKeyUp()) {
@@ -337,6 +412,13 @@ bool MainWindow::create(HINSTANCE instance,
         tabManager_->newTab("", {.select = true});
         syncActiveTabMode();
     }
+    if (tabChrome_) {
+        tabChrome_->reconcilePins();
+    }
+    if (liveFolders_) {
+        liveFolders_->start();
+    }
+    QueryPerformanceCounter(&engineLastTick_);
     SetTimer(hwnd_, kEngineTickTimerId, 500, nullptr);
     if (omniboxCtrl_ && omniboxOverlay_.needsTick(*omniboxCtrl_)) ensureAnimTimer();
 
@@ -389,7 +471,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const float scale = dpiScaleFor(hwnd_);
         const auto layout = CaptionButtons::computeLayout(
             static_cast<float>(rc.right - rc.left) / scale,
-            effectiveStripHeight(),
+            effectiveCaptionHeight(),
             effectiveShowCardFrame());
         const CaptionButton hit = CaptionButtons::hitTest(layout, static_cast<float>(pt.x) / scale,
                                                           static_cast<float>(pt.y) / scale);
@@ -444,7 +526,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const float scale = dpiScaleFor(hwnd_);
             const auto layout = CaptionButtons::computeLayout(
                 static_cast<float>(rc.right - rc.left) / scale,
-                effectiveStripHeight(),
+                effectiveCaptionHeight(),
                 effectiveShowCardFrame());
             const CaptionButton hit = CaptionButtons::hitTest(
                 layout, static_cast<float>(pt.x) / scale, static_cast<float>(pt.y) / scale);
@@ -454,6 +536,29 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             return 0;
+        }
+        if (msg == WM_LBUTTONUP && prefs_ &&
+            (chromeCaptured_ || sidebarView_.isDragging() || tabStripView_.isDragging())) {
+            const float scale = dpiScaleFor(hwnd_);
+            const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+            const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+            if (chromeCaptured_) {
+                chromeCaptured_ = false;
+                if (GetCapture() == hwnd_) {
+                    ReleaseCapture();
+                }
+            }
+            bool handled = false;
+            if (sidebarView_.isDragging()) {
+                handled = sidebarView_.onLeftUp(xDip, yDip, *prefs_);
+            } else if (tabStripView_.isDragging()) {
+                handled = tabStripView_.onLeftUp(xDip, yDip);
+            }
+            if (handled) {
+                syncFromPreferences(false);
+                renderFrame();
+                return 0;
+            }
         }
         if (msg == WM_LBUTTONUP && internalPageView_.onLeftUp()) {
             renderFrame();
@@ -510,6 +615,32 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool isDblClick = (msg == WM_LBUTTONDBLCLK);
+
+        if (tabChrome_ && tabChrome_->switcher().isVisible()) {
+            tabSwitcherView_.onLeftClick(xDip, yDip, tabChrome_->switcher());
+            renderFrame();
+            return 0;
+        }
+        if (folderPeekOverlay_.isVisible()) {
+            if (folderPeekOverlay_.panelRect().contains(xDip, yDip)) {
+                if (const auto pickedTab = folderPeekOverlay_.onLeftClick(xDip, yDip)) {
+                    selectTabFromChrome(*pickedTab);
+                }
+                renderFrame();
+                return 0;
+            }
+            folderPeekOverlay_.dismiss();
+        }
+        if (pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending()) {
+            pinPreviewOverlay_.dismiss();
+        }
+
+        const bool wasEditingChrome = sidebarView_.isEditing() || tabStripView_.isEditing();
+        if (wasEditingChrome) {
+            commitActiveInlineEdit();
+            renderFrame();
+        }
 
         if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
             if (omniboxOverlay_.onLeftDown(xDip, yDip, msg == WM_LBUTTONDBLCLK, *omniboxCtrl_, makeOmniboxCallbacks())) {
@@ -544,19 +675,85 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
         }
-        if (hasAddressLineDip_ &&
-            xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
-            yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom &&
-            omniboxCtrl_) {
-            homeView_.clearFocus();
-            internalPageView_.unfocusHunt();
-            omniboxCtrl_->openThisTab(true);
-            omniboxOverlay_.setFocused(true);
-            omniboxOverlay_.syncFromController(*omniboxCtrl_, true);
-            SetFocus(hwnd_);
-            ensureAnimTimer();
+        if (hasLogoDip_ &&
+            xDip >= lastLogoDip_.left && xDip <= lastLogoDip_.right &&
+            yDip >= lastLogoDip_.top && yDip <= lastLogoDip_.bottom) {
+            if (tabManager_) {
+                if (const auto ip = core::InternalPage::parse("search://home")) {
+                    tabManager_->openInternalPage(*ip, false);
+                }
+            }
+            syncActiveTabMode();
             renderFrame();
             return 0;
+        }
+        const bool siteCardBtnHit =
+            (effectiveSidebarMode() && sidebarOpen_ &&
+             sidebarView_.hitTest(xDip, yDip).kind == SidebarView::HitKind::SiteCardButton) ||
+            (!effectiveSidebarMode() &&
+             tabStripView_.hitTest(xDip, yDip).kind == TabStripView::HitKind::SiteCardButton);
+        if (hasAddressLineDip_ && !siteCardBtnHit &&
+            xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
+            yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom) {
+            const bool inlineSidebarAddr =
+                effectiveSidebarMode() && sidebarOpen_ && !sidebarView_.lastLayout().addressBarRect.empty();
+            const bool inlineStripAddr = !effectiveSidebarMode() && !tabStripView_.lastLayout().addressBarRect.empty();
+            if (!inlineSidebarAddr && !inlineStripAddr && xDip >= lastAddressLineDip_.right - 24.0f) {
+                const auto* t = tabManager_ ? tabManager_->activeTab() : nullptr;
+                if (t && hwnd_) {
+                    const std::string raw = t->internalPage() ? t->internalPage()->url : t->url();
+                    const std::wstring wMsg = WindowTitle::utf8ToWide(raw.empty() ? std::string("Blank Page") : raw);
+                    MessageBoxW(hwnd_, wMsg.c_str(), L"Site Information", MB_OK | MB_ICONINFORMATION);
+                }
+                return 0;
+            }
+            if (omniboxCtrl_) {
+                homeView_.clearFocus();
+                internalPageView_.unfocusHunt();
+                omniboxCtrl_->openThisTab(true);
+                omniboxOverlay_.setFocused(true);
+                omniboxOverlay_.syncFromController(*omniboxCtrl_, true);
+                SetFocus(hwnd_);
+                ensureAnimTimer();
+                renderFrame();
+                return 0;
+            }
+        }
+        if (prefs_ && !fullScreen_.isPageFullScreen()) {
+            if (effectiveSidebarMode() && sidebarOpen_) {
+                if (playerCtrl_ && tabManager_ &&
+                    PlayerView::shouldShow(*prefs_, PlayerView::buildEntries(*playerCtrl_, *tabManager_, *prefs_)) &&
+                    playerView_.onLeftClick(xDip, yDip)) {
+                    renderFrame();
+                    return 0;
+                }
+                if (sidebarView_.onLeftDown(xDip, yDip, isDblClick, shift, ctrl, *prefs_)) {
+                    if (sidebarView_.isEditing()) {
+                        SetFocus(hwnd_);
+                    }
+                    if (sidebarView_.isDragging()) {
+                        SetCapture(hwnd_);
+                        chromeCaptured_ = true;
+                    }
+                    ensureAnimTimer();
+                    renderFrame();
+                    return 0;
+                }
+            } else if (!effectiveSidebarMode() &&
+                       (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed())) {
+                if (tabStripView_.onLeftDown(xDip, yDip, isDblClick, shift, ctrl, *prefs_)) {
+                    if (tabStripView_.isEditing()) {
+                        SetFocus(hwnd_);
+                    }
+                    if (tabStripView_.isDragging()) {
+                        SetCapture(hwnd_);
+                        chromeCaptured_ = true;
+                    }
+                    ensureAnimTimer();
+                    renderFrame();
+                    return 0;
+                }
+            }
         }
         if (hasBookmarksBarDip_ && bookmarks_ &&
             xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
@@ -587,7 +784,8 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (const auto ip = core::InternalPage::parse(act->internalPage()->url)) {
                     const bool wasHunt = internalPageView_.isHuntFocused();
                     if (internalPageView_.onLeftClick(xDip, yDip, ctrl, *ip, *history_, *bookmarks_,
-                                                      makeInternalPageCallbacks(), msg == WM_LBUTTONDBLCLK)) {
+                                                      makeInternalPageCallbacks(), msg == WM_LBUTTONDBLCLK,
+                                                      archive_.get())) {
                         omniboxOverlay_.setFocused(false);
                         SetFocus(hwnd_);
                         if (internalPageView_.needsTick()) ensureAnimTimer();
@@ -607,10 +805,38 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
+    case WM_NCRBUTTONUP: {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd_, &pt);
+        const float scale = dpiScaleFor(hwnd_);
+        const float xDip = static_cast<float>(pt.x) / scale;
+        const float yDip = static_cast<float>(pt.y) / scale;
+        if (!effectiveSidebarMode() && !fullScreen_.isPageFullScreen() &&
+            (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed()) &&
+            tabStripView_.onRightClick(xDip, yDip)) {
+            return 0;
+        }
+        if (effectiveSidebarMode() && sidebarOpen_ && !fullScreen_.isPageFullScreen() &&
+            sidebarView_.onRightClick(xDip, yDip)) {
+            return 0;
+        }
+        break;
+    }
+
     case WM_RBUTTONDOWN: {
         const float scale = dpiScaleFor(hwnd_);
         const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
         const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        if (pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending()) {
+            pinPreviewOverlay_.dismiss();
+        }
+        if (folderPeekOverlay_.isVisible() && !folderPeekOverlay_.panelRect().contains(xDip, yDip)) {
+            folderPeekOverlay_.dismiss();
+        }
+        if (sidebarView_.isEditing() || tabStripView_.isEditing()) {
+            commitActiveInlineEdit();
+            renderFrame();
+        }
         if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
             if (omniboxOverlay_.onRightClick(hwnd_, xDip, yDip, scale, *omniboxCtrl_, makeOmniboxCallbacks())) {
                 renderFrame();
@@ -626,6 +852,17 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (tabManager_) {
                     if (auto* host = tabManager_->activeHost()) host->moveFocus(true);
                 }
+                renderFrame();
+                return 0;
+            }
+        }
+        if (!fullScreen_.isPageFullScreen()) {
+            if (effectiveSidebarMode() && sidebarOpen_ && sidebarView_.onRightClick(xDip, yDip)) {
+                renderFrame();
+                return 0;
+            }
+            if (!effectiveSidebarMode() && (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed()) &&
+                tabStripView_.onRightClick(xDip, yDip)) {
                 renderFrame();
                 return 0;
             }
@@ -670,6 +907,15 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (!fullScreen_.isPageFullScreen()) {
+            if (effectiveSidebarMode() && sidebarOpen_ && sidebarView_.onMiddleClick(xDip, yDip)) {
+                return 0;
+            }
+            if (!effectiveSidebarMode() && (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed()) &&
+                tabStripView_.onMiddleClick(xDip, yDip)) {
+                return 0;
+            }
+        }
         if (hasBookmarksBarDip_ && bookmarks_ &&
             xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
             yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
@@ -695,6 +941,26 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_MOUSEWHEEL: {
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd_, &pt);
+        const float scale = dpiScaleFor(hwnd_);
+        const float xDip = static_cast<float>(pt.x) / scale;
+        const float yDip = static_cast<float>(pt.y) / scale;
+        if (folderPeekOverlay_.isVisible() && folderPeekOverlay_.onMouseWheel(xDip, yDip, delta)) {
+            renderFrame();
+            return 0;
+        }
+        if (!fullScreen_.isPageFullScreen()) {
+            if (effectiveSidebarMode() && sidebarOpen_ && sidebarView_.onMouseWheel(xDip, yDip, delta)) {
+                renderFrame();
+                return 0;
+            }
+            if (!effectiveSidebarMode() && (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed()) &&
+                tabStripView_.onMouseWheel(xDip, yDip, delta)) {
+                renderFrame();
+                return 0;
+            }
+        }
         if (tabManager_) {
             const auto* act = tabManager_->activeTab();
             if (act && act->internalPage()) {
@@ -708,11 +974,31 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
+    case WM_MOUSEHWHEEL: {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd_, &pt);
+        const float scale = dpiScaleFor(hwnd_);
+        const float xDip = static_cast<float>(pt.x) / scale;
+        const float yDip = static_cast<float>(pt.y) / scale;
+        if (!fullScreen_.isPageFullScreen() && !effectiveSidebarMode() &&
+            (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed()) &&
+            tabStripView_.onMouseWheel(xDip, yDip, -delta)) {
+            renderFrame();
+            return 0;
+        }
+        if (tabManager_) {
+            if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
+                return 0;
+            }
+        }
+        break;
+    }
+
     case WM_RBUTTONUP:
     case WM_RBUTTONDBLCLK:
     case WM_MBUTTONDOWN:
     case WM_MBUTTONDBLCLK:
-    case WM_MOUSEHWHEEL:
         if (tabManager_) {
             if (auto* host = tabManager_->activeHost(); host && host->sendMouseMessage(msg, wParam, lParam, hwnd_)) {
                 return 0;
@@ -741,6 +1027,15 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const float scale = dpiScaleFor(hwnd_);
             const float xDip = static_cast<float>(pt.x) / scale;
             const float yDip = static_cast<float>(pt.y) / scale;
+            if (tabChrome_ && tabChrome_->switcher().isVisible()) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            if (folderPeekOverlay_.isVisible() && folderPeekOverlay_.panelRect().contains(xDip, yDip)) {
+                SetCursor(LoadCursorW(nullptr,
+                                      folderPeekOverlay_.wantsHandCursor(xDip, yDip) ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
             if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
                 if (omniboxOverlay_.wantsIBeamCursor(xDip, yDip)) {
                     SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
@@ -760,6 +1055,38 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 yDip >= lastAddressLineDip_.top && yDip <= lastAddressLineDip_.bottom) {
                 SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                 return TRUE;
+            }
+            if (!fullScreen_.isPageFullScreen()) {
+                if (effectiveSidebarMode() && sidebarOpen_) {
+                    if (playerCtrl_ && tabManager_ && prefs_ &&
+                        PlayerView::shouldShow(*prefs_, PlayerView::buildEntries(*playerCtrl_, *tabManager_, *prefs_)) &&
+                        playerView_.wantsHandCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                    if (sidebarView_.wantsResizeCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                        return TRUE;
+                    }
+                    if (sidebarView_.wantsIBeamCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                        return TRUE;
+                    }
+                    if (sidebarView_.wantsHandCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                } else if (!effectiveSidebarMode() &&
+                           (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed())) {
+                    if (tabStripView_.wantsIBeamCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                        return TRUE;
+                    }
+                    if (tabStripView_.wantsHandCursor(xDip, yDip)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
             }
             if (hasBookmarksBarDip_ &&
                 xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
@@ -809,16 +1136,27 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             captionButtons_.setPressed(CaptionButton::None);
             renderFrame();
         }
+        if (chromeCaptured_ || sidebarView_.isDragging() || tabStripView_.isDragging()) {
+            chromeCaptured_ = false;
+            if (prefs_) sidebarView_.cancelInteractions(*prefs_);
+            tabStripView_.cancelInteractions();
+            renderFrame();
+        }
         break;
 
     case WM_MOUSEMOVE: {
+        if (!trackingClientMouseLeave_) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
+            TrackMouseEvent(&tme);
+            trackingClientMouseLeave_ = true;
+        }
         if (captionCaptured_) {
             RECT rc{};
             GetClientRect(hwnd_, &rc);
             const float scale = dpiScaleFor(hwnd_);
             const auto layout = CaptionButtons::computeLayout(
                 static_cast<float>(rc.right - rc.left) / scale,
-                effectiveStripHeight(),
+                effectiveCaptionHeight(),
                 effectiveShowCardFrame());
             const CaptionButton hit = CaptionButtons::hitTest(
                 layout,
@@ -847,18 +1185,56 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const float scale = dpiScaleFor(hwnd_);
         const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
         const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        const bool leftDown = (wParam & MK_LBUTTON) != 0;
+        if (tabChrome_ && tabChrome_->switcher().isVisible()) {
+            if (tabSwitcherView_.onMouseMove(xDip, yDip, tabChrome_->switcher())) {
+                ensureAnimTimer();
+                renderFrame();
+            }
+            return 0;
+        }
+        if (folderPeekOverlay_.isVisible()) {
+            needRedraw |= folderPeekOverlay_.onMouseMove(xDip, yDip);
+        }
         const bool scrimBlocks = omniboxCtrl_ && omniboxCtrl_->isOverlay() && !omniboxCtrl_->isInlineEdit();
         if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
             needRedraw |= omniboxOverlay_.onMouseMove(xDip, yDip, *omniboxCtrl_);
         }
-        if (!scrimBlocks && hasBookmarksBarDip_ &&
+        if (!scrimBlocks && prefs_ && !fullScreen_.isPageFullScreen()) {
+            if (effectiveSidebarMode()) {
+                if (sidebarOpen_ && playerCtrl_ && tabManager_ &&
+                    PlayerView::shouldShow(*prefs_, PlayerView::buildEntries(*playerCtrl_, *tabManager_, *prefs_))) {
+                    needRedraw |= playerView_.onMouseMove(xDip, yDip);
+                } else {
+                    playerView_.clearHover();
+                }
+                const auto workArea = currentWorkAreaDip();
+                const auto policy = currentMotionPolicy();
+                if (sidebarView_.onMouseMove(xDip, yDip, *prefs_, policy, leftDown, true,
+                                             static_cast<float>(workArea.width),
+                                             static_cast<float>(workArea.height))) {
+                    needRedraw = true;
+                }
+                syncFoldVisibilityChange();
+                if (sidebarView_.iconCloseDwellRemaining() > 0.0 || sidebarView_.isResizing() ||
+                    sidebarView_.fold().state().peeking) {
+                    ensureAnimTimer();
+                }
+            } else if (!effectiveSidebarMode() &&
+                       (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed())) {
+                needRedraw |= tabStripView_.onMouseMove(xDip, yDip, leftDown);
+            }
+        }
+        updateChromeHoverOverlays(xDip, yDip, leftDown);
+        const bool suppressPageMouse = scrimBlocks || chromeCaptured_ || sidebarView_.isDragging() || tabStripView_.isDragging();
+        if (!suppressPageMouse && hasBookmarksBarDip_ &&
             xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
             yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
             needRedraw |= bookmarksBar_.onMouseMove(xDip, yDip, bookmarksBar_.lastLayout());
         } else {
             bookmarksBar_.clearHover();
         }
-        if (!scrimBlocks && tabManager_ && bookmarks_) {
+        if (!suppressPageMouse && tabManager_ && bookmarks_) {
             const auto* act = tabManager_->activeTab();
             if (act && act->isBlank()) {
                 needRedraw |= homeView_.onMouseMove(xDip, yDip, *bookmarks_, makeHomeViewCallbacks());
@@ -870,13 +1246,13 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         } else {
             internalPageView_.clearHover();
         }
-        if (!scrimBlocks && tabManager_) {
+        if (!suppressPageMouse && tabManager_) {
             needRedraw |= pageStage_.onMouseMove(xDip, yDip, lastCardDip_, tabManager_->activeTab());
         } else {
             pageStage_.clearHover();
         }
         if (needRedraw) renderFrame();
-        if (!scrimBlocks && tabManager_) {
+        if (!suppressPageMouse && tabManager_) {
             if (auto* host = tabManager_->activeHost()) {
                 host->sendMouseMessage(msg, wParam, lParam, hwnd_);
             }
@@ -886,6 +1262,16 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CHAR: {
         const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (sidebarView_.isEditing() && sidebarView_.handleChar(ch)) {
+            ensureAnimTimer();
+            renderFrame();
+            return 0;
+        }
+        if (tabStripView_.isEditing() && tabStripView_.handleChar(ch)) {
+            ensureAnimTimer();
+            renderFrame();
+            return 0;
+        }
         if (homeView_.editor().open && homeView_.handleChar(ch)) {
             if (homeView_.needsTick()) ensureAnimTimer();
             renderFrame();
@@ -910,6 +1296,17 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_MOUSELEAVE:
+        trackingClientMouseLeave_ = false;
+        sidebarView_.clearHover();
+        tabStripView_.clearHover();
+        playerView_.clearHover();
+        pinPreviewOverlay_.endHover();
+        if (folderPeekOverlay_.isVisible()) {
+            folderPeekOverlay_.watchPointer(-1000.0f, -1000.0f, {}, false);
+        }
+        if (pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending() || folderPeekOverlay_.isVisible()) {
+            ensureAnimTimer();
+        }
         bookmarksBar_.clearHover();
         omniboxOverlay_.clearHover();
         internalPageView_.clearHover();
@@ -944,8 +1341,24 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_ACTIVATE:
         windowActive_ = (LOWORD(wParam) != WA_INACTIVE);
+        if (!windowActive_) {
+            ctrlHeld_ = false;
+            cancelChromeDragInteractions();
+            commitActiveInlineEdit();
+            cancelTabSwitcher();
+            pinPreviewOverlay_.dismiss();
+            folderPeekOverlay_.dismiss();
+        }
         renderFrame();
         return 0;
+
+    case WM_KILLFOCUS:
+        ctrlHeld_ = false;
+        if (tabChrome_ && tabChrome_->switcher().isActive()) {
+            cancelTabSwitcher();
+            renderFrame();
+        }
+        break;
 
     case WM_ACTIVATEAPP:
         if (wParam == TRUE && !core::Store::testing()) {
@@ -1014,6 +1427,17 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_KEYUP:
+        if (wParam == VK_CONTROL) {
+            const bool hadHints = ctrlHeld_;
+            ctrlHeld_ = false;
+            if (tabChrome_ && tabChrome_->switcher().isActive()) {
+                commitTabSwitcher();
+                return 0;
+            }
+            if (hadHints && prefs_ && prefs_->showsTabShortcuts()) {
+                renderFrame();
+            }
+        }
         if (wParam == VK_ESCAPE && fullScreen_.handleEscapeKeyUp()) {
             return 0;
         }
@@ -1037,9 +1461,30 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (wParam == kEngineTickTimerId) {
+            LARGE_INTEGER nowQpc{};
+            QueryPerformanceCounter(&nowQpc);
+            const double dt = (qpcFreq_.QuadPart > 0)
+                                  ? static_cast<double>(nowQpc.QuadPart - engineLastTick_.QuadPart) /
+                                        static_cast<double>(qpcFreq_.QuadPart)
+                                  : 0.5;
+            engineLastTick_ = nowQpc;
             if (tabManager_) {
                 tabManager_->tick();
                 pageStage_.syncLayout(*tabManager_, lastCardBoundsPx_);
+            }
+            if (liveFolders_) {
+                liveFolders_->tick(dt);
+            }
+            if (playerCtrl_) {
+                playerCtrl_->tick(dt);
+            }
+            if (tabChrome_) {
+                const bool wasVis = tabChrome_->switcher().isVisible();
+                tabChrome_->tick(engineMonotonicSec());
+                if (tabChrome_->switcher().isVisible() != wasVis) {
+                    ensureAnimTimer();
+                    renderFrame();
+                }
             }
             return 0;
         }
@@ -1136,8 +1581,9 @@ LRESULT MainWindow::handleHitTest(LPARAM lParam) const {
 
     if (!IsZoomed(hwnd_) && !fullScreen_.isAnyFullScreen()) {
         constexpr float edge = 6.0f;
-        const bool left = xDip < edge;
-        const bool right = xDip >= wDip - edge;
+        const float hEdge = effectiveSidebarMode() ? 2.5f : edge;
+        const bool left = xDip < hEdge;
+        const bool right = xDip >= wDip - hEdge;
         const bool top = yDip < edge;
         const bool bottom = yDip >= hDip - edge;
         if (top && left) return HTTOPLEFT;
@@ -1154,10 +1600,16 @@ LRESULT MainWindow::handleHitTest(LPARAM lParam) const {
                             (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed());
     if (showChrome) {
         const float band = effectiveStripHeight();
-        const auto layout = CaptionButtons::computeLayout(wDip, band, effectiveShowCardFrame());
+        const float capBand = effectiveCaptionHeight();
+        const auto layout = CaptionButtons::computeLayout(wDip, capBand, effectiveShowCardFrame());
         const CaptionButton btn = CaptionButtons::hitTest(layout, xDip, yDip);
         if (btn != CaptionButton::None) {
             return CaptionButtons::toNcHitTest(btn);
+        }
+        if (hasLogoDip_ &&
+            xDip >= lastLogoDip_.left && xDip <= lastLogoDip_.right &&
+            yDip >= lastLogoDip_.top && yDip <= lastLogoDip_.bottom) {
+            return HTCLIENT;
         }
         if (hasAddressLineDip_ &&
             xDip >= lastAddressLineDip_.left && xDip <= lastAddressLineDip_.right &&
@@ -1166,6 +1618,22 @@ LRESULT MainWindow::handleHitTest(LPARAM lParam) const {
         }
         if (omniboxCtrl_ && omniboxCtrl_->isOverlay() && !omniboxCtrl_->isInlineEdit()) {
             return HTCLIENT;
+        }
+        if (tabChrome_ && tabChrome_->switcher().isVisible()) {
+            return HTCLIENT;
+        }
+        if (!effectiveSidebarMode()) {
+            const auto stripHit = tabStripView_.hitTest(xDip, yDip);
+            if (stripHit.kind != TabStripView::HitKind::None &&
+                stripHit.kind != TabStripView::HitKind::DragStrip) {
+                return HTCLIENT;
+            }
+        } else if (sidebarOpen_) {
+            const auto sideHit = sidebarView_.hitTest(xDip, yDip);
+            if (sideHit.kind != SidebarView::HitKind::None &&
+                sideHit.kind != SidebarView::HitKind::DragStrip) {
+                return HTCLIENT;
+            }
         }
         if (yDip < band) {
             return HTCAPTION;
@@ -1335,8 +1803,13 @@ void MainWindow::renderFrame() {
     const bool showCardFrame = effectiveShowCardFrame();
 
     const bool rightSide = prefs_ && prefs_->sidePosition() == design::SidebarPosition::Right;
-    const float sideW = sideMode && !fullScreen_.isPageFullScreen()
-                            ? design::pixelSnapF(static_cast<float>(sidebarWidth_.value()), scale)
+    const float rawSideDip = (sideMode && !fullScreen_.isPageFullScreen() && sidebarView_.isResizing())
+                                 ? (sidebarView_.resize().liveNarrowed()
+                                        ? design::Metrics::iconColumn
+                                        : static_cast<float>(sidebarView_.resize().liveWidthDip()))
+                                 : static_cast<float>(sidebarWidth_.value());
+    const float sideW = (sideMode && !fullScreen_.isPageFullScreen())
+                            ? design::pixelSnapF(rawSideDip, scale)
                             : 0.0f;
     // Dedicated top frame strip (`36px` in sidebar mode; `52/36px` in top-strip mode) gives caption buttons
     // & address bar their own clean area above the page card; collapses to 0 in fullscreen unless revealed.
@@ -1345,6 +1818,7 @@ void MainWindow::renderFrame() {
                              : fullScreen_.revealInset();
 
     const engine::Tab* actTab = tabManager_ ? tabManager_->activeTab() : nullptr;
+    const motion::MotionPolicy motionPolicy = currentMotionPolicy();
     const bool showBar = prefs_ && bookmarks_ &&
                          BookmarksBar::shouldShow(*prefs_, *bookmarks_, sideMode && !sidebarOpen_,
                                                   actTab ? actTab->isBlank() : true,
@@ -1363,6 +1837,34 @@ void MainWindow::renderFrame() {
 
     hasBookmarksBarDip_ = showBar && !fullScreen_.isPageFullScreen();
     lastBookmarksBarDip_ = D2D1::RectF(cardLeft, topBar, cardRight, topBar + barH);
+
+    SidebarSnapshot sideSnapshot;
+    TabStripSnapshot stripSnapshot;
+    const bool renderSidebarNow =
+        sideMode && sideW > 0.5f && !fullScreen_.isPageFullScreen() && tabManager_ && tabChrome_ && prefs_ && pinFolders_;
+    const bool renderTopStripNow =
+        !sideMode && !fullScreen_.isPageFullScreen() &&
+        (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed()) &&
+        tabManager_ && tabChrome_ && prefs_;
+
+    const std::vector<SidebarSpaceItem> spaces = currentSpaces();
+    if (renderSidebarNow) {
+        sideSnapshot = SidebarView::buildSnapshot(
+            *tabManager_, *tabChrome_, *prefs_, *pinFolders_, liveFolders_.get(), spaces,
+            fullScreen_.isAnyFullScreen(), isDark, hasBookmarksBarDip_, false, ctrlHeld_);
+        if (playerCtrl_) {
+            const auto pEntries = PlayerView::buildEntries(*playerCtrl_, *tabManager_, *prefs_);
+            sideSnapshot.playerHeightDip = PlayerView::shouldShow(*prefs_, pEntries)
+                                               ? PlayerView::requiredHeight(*prefs_, pEntries.size())
+                                               : 0.0f;
+        } else {
+            sideSnapshot.playerHeightDip = 0.0f;
+        }
+    } else if (renderTopStripNow) {
+        stripSnapshot = TabStripView::buildSnapshot(
+            *tabManager_, *tabChrome_, *prefs_, spaces,
+            fullScreen_.isAnyFullScreen(), isDark, hasBookmarksBarDip_, false, ctrlHeld_);
+    }
 
     const D2D1_ROUNDED_RECT pageCard = D2D1::RoundedRect(
         D2D1::RectF(cardLeft, cardTop, cardRight, cardBottom), radius, radius);
@@ -1433,7 +1935,8 @@ void MainWindow::renderFrame() {
             if (actTab && actTab->internalPage() && history_ && bookmarks_ && prefs_) {
                 if (const auto ip = core::InternalPage::parse(actTab->internalPage()->url)) {
                     internalPageView_.render(d2dContext_.Get(), dwriteFactory_.Get(), pageCard.rect, *ip,
-                                             *history_, *bookmarks_, *prefs_, favicons_.get(), isDark);
+                                             *history_, *bookmarks_, *prefs_, favicons_.get(), isDark,
+                                             archive_.get());
                 }
             } else {
                 if (prefs_) {
@@ -1480,7 +1983,7 @@ void MainWindow::renderFrame() {
                 if (topGap > 0.0f) {
                     d2dContext_->DrawLine({cardLeft, cardTop}, {cardRight, cardTop}, edgeBrush.Get(), stroke);
                 }
-                if (sideW > 0.0f) {
+                if (sideW > 0.0f && !renderSidebarNow) {
                     const float xDiv = rightSide ? cardRight : cardLeft;
                     d2dContext_->DrawLine({xDiv, cardTop}, {xDiv, cardBottom}, edgeBrush.Get(), stroke);
                 }
@@ -1504,6 +2007,25 @@ void MainWindow::renderFrame() {
         }
     }
 
+    if (renderSidebarNow) {
+        const float availW = std::max(1.0f, size.width);
+        const float colReserve = std::clamp(sideW, 1.0f, availW);
+        (void)colReserve;
+        sidebarView_.render(d2dContext_.Get(), dwriteFactory_.Get(), *prefs_, sideSnapshot, favicons_.get(),
+                            motionPolicy, scale);
+        if (playerCtrl_) {
+            const auto playerEntries = PlayerView::buildEntries(*playerCtrl_, *tabManager_, *prefs_);
+            if (PlayerView::shouldShow(*prefs_, playerEntries)) {
+                playerView_.render(d2dContext_.Get(), dwriteFactory_.Get(),
+                                   sidebarView_.lastLayout().shell.playerFrame, *prefs_, playerEntries,
+                                   favicons_.get(), isDark, !glassPref && showCardFrame);
+            }
+        }
+    } else if (renderTopStripNow) {
+        tabStripView_.render(d2dContext_.Get(), dwriteFactory_.Get(), *prefs_, stripSnapshot, favicons_.get(),
+                             motionPolicy, scale);
+    }
+
     if (hasBookmarksBarDip_ && bookmarks_) {
         bookmarksBar_.render(
             d2dContext_.Get(), dwriteFactory_.Get(), lastBookmarksBarDip_, *bookmarks_,
@@ -1514,12 +2036,33 @@ void MainWindow::renderFrame() {
     const bool showCaption = !fullScreen_.isPageFullScreen() &&
                              (!fullScreen_.isWindowFullScreen() || fullScreen_.isBarRevealed());
     hasAddressLineDip_ = false;
+    hasLogoDip_ = false;
     if (showCaption) {
-        const auto cl = CaptionButtons::computeLayout(size.width, effectiveStripHeight(), showCardFrame);
+        const float topH = effectiveStripHeight();
+        const float capH = effectiveCaptionHeight();
+        const auto cl = CaptionButtons::computeLayout(size.width, capH, showCardFrame);
         drawCaptionButtons(cl, scale);
 
-        if (shouldShowAddressLine()) {
-            lastAddressLineDip_ = addressLineRectDip(size.width, effectiveStripHeight(), showCardFrame, sideW, rightSide);
+        if (!renderTopStripNow && (!renderSidebarNow || rightSide)) {
+            const float logoTop = (capH - 14.0f) * 0.5f;
+            lastLogoDip_ = D2D1::RectF(12.0f, logoTop, 43.0f, logoTop + 14.0f);
+            hasLogoDip_ = true;
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> logoBr;
+            d2dContext_->CreateSolidColorBrush(toD2D(design::Palette::ink.resolve(isDark)), &logoBr);
+            if (logoBr) {
+                TabChromeDraw::drawLogomark(d2dContext_.Get(), logoBr.Get(), TabChromeDraw::fromD2D(lastLogoDip_),
+                                            false, isDark);
+            }
+        }
+
+        if (renderTopStripNow) {
+            const auto& stripAddr = tabStripView_.lastLayout().addressBarRect;
+            if (!stripAddr.empty()) {
+                lastAddressLineDip_ = TabChromeDraw::toD2D(stripAddr);
+                hasAddressLineDip_ = true;
+            }
+        } else if (shouldShowAddressLine()) {
+            lastAddressLineDip_ = addressLineRectDip(size.width, topH, showCardFrame, sideW, rightSide);
             if ((lastAddressLineDip_.right - lastAddressLineDip_.left) >= 120.0f) {
                 hasAddressLineDip_ = true;
                 if (!omniboxCtrl_ || !omniboxCtrl_->isInlineEdit()) {
@@ -1543,10 +2086,10 @@ void MainWindow::renderFrame() {
                                 std::string disp = "Search or enter address";
                                 bool isPlaceholder = true;
                                 if (actTab && !actTab->url().empty()) {
-                                    disp = actTab->url();
+                                    disp = TabChromeDraw::formatAtRestText(actTab->url());
                                     isPlaceholder = false;
                                 } else if (actTab && actTab->internalPage()) {
-                                    disp = actTab->internalPage()->url;
+                                    disp = TabChromeDraw::formatAtRestText(actTab->internalPage()->url);
                                     isPlaceholder = false;
                                 }
                                 const std::wstring wDisp = WindowTitle::utf8ToWide(disp);
@@ -1555,13 +2098,23 @@ void MainWindow::renderFrame() {
                                 d2dContext_->DrawText(
                                     wDisp.c_str(), static_cast<UINT32>(wDisp.size()), fmt12.Get(),
                                     D2D1::RectF(lastAddressLineDip_.left + 10.0f, lastAddressLineDip_.top,
-                                                lastAddressLineDip_.right - 10.0f, lastAddressLineDip_.bottom),
+                                                lastAddressLineDip_.right - 28.0f, lastAddressLineDip_.bottom),
                                     pillBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                const ChromeBox siteBox{lastAddressLineDip_.right - 24.0f,
+                                                        lastAddressLineDip_.top + 2.0f,
+                                                        lastAddressLineDip_.right - 2.0f,
+                                                        lastAddressLineDip_.bottom - 2.0f};
+                                TabChromeDraw::drawSymbolDoor(d2dContext_.Get(), dwriteFactory_.Get(), pillBr.Get(),
+                                                              siteBox, L"☰", false, false, false, std::nullopt, isDark,
+                                                              false, 6.0f);
                             }
                         }
                     }
                 }
             }
+        } else if (renderSidebarNow && !sidebarView_.lastLayout().addressBarRect.empty()) {
+            lastAddressLineDip_ = TabChromeDraw::toD2D(sidebarView_.lastLayout().addressBarRect);
+            hasAddressLineDip_ = true;
         }
     }
 
@@ -1575,6 +2128,18 @@ void MainWindow::renderFrame() {
         omniboxOverlay_.render(
             d2dContext_.Get(), dwriteFactory_.Get(), pageCard.rect, winDip, inlineAnchor,
             *omniboxCtrl_, *prefs_, favicons_.get(), isDark, homeThemed);
+    }
+
+    if (pinPreviewOverlay_.isVisible()) {
+        pinPreviewOverlay_.render(d2dContext_.Get(), dwriteFactory_.Get(), isDark);
+    }
+    if (folderPeekOverlay_.isVisible()) {
+        folderPeekOverlay_.render(d2dContext_.Get(), dwriteFactory_.Get(), favicons_.get(), isDark);
+    }
+    if (tabChrome_ && tabChrome_->switcher().isVisible() && tabManager_ && prefs_) {
+        const auto swEntries = TabSwitcherView::buildEntries(tabChrome_->switcher(), *tabManager_);
+        tabSwitcherView_.render(d2dContext_.Get(), dwriteFactory_.Get(), tabChrome_->switcher(), *prefs_,
+                                swEntries, favicons_.get(), motionPolicy, isDark);
     }
 
     if (fullScreen_.reminderAlpha() > 0.001f) {
@@ -1748,10 +2313,16 @@ void MainWindow::syncFromPreferences(bool immediate) {
     const bool sideMode = effectiveSidebarMode();
     if (!sideMode) {
         sidebarOpen_ = false;
-    } else if (!lastSidebarPref_) {
-        sidebarOpen_ = !prefs_->sideHides();
+        sidebarView_.fold().reset(true);
+    } else if (!lastSidebarPref_ || prefs_->sideHides() != lastSideHidesPref_) {
+        const bool initFolded = prefs_->sideHides();
+        sidebarView_.fold().reset(initFolded);
+        sidebarOpen_ = sidebarView_.fold().sidebarVisible();
+    } else {
+        sidebarOpen_ = sidebarView_.fold().sidebarVisible();
     }
     lastSidebarPref_ = sideMode;
+    lastSideHidesPref_ = prefs_->sideHides();
 
     const double targetW = (sideMode && sidebarOpen_) ? prefs_->columnWidth() : 0.0;
     if (immediate) {
@@ -1782,14 +2353,17 @@ void MainWindow::updateThemeBackdrop() {
 }
 
 void MainWindow::toggleSidebar() {
-    if (!effectiveSidebarMode()) {
+    if (!effectiveSidebarMode() || !prefs_) {
         return;
     }
-    sidebarOpen_ = !sidebarOpen_;
-    const double target = sidebarOpen_ ? (prefs_ ? prefs_->columnWidth() : design::Metrics::sideDefault) : 0.0;
+    const bool hasPages = tabManager_ && !tabManager_->tabs().empty();
+    sidebarView_.fold().toggleFold(*prefs_, currentMotionPolicy(), hasPages);
+    sidebarOpen_ = sidebarView_.fold().sidebarVisible();
+    const double target = sidebarOpen_ ? prefs_->columnWidth() : 0.0;
     sidebarWidth_.setTarget(target, currentMotionPolicy());
     ensureAnimTimer();
     scheduleSaveFrame();
+    renderFrame();
 }
 
 void MainWindow::scheduleSaveFrame() {
@@ -1868,10 +2442,53 @@ void MainWindow::stepAnimations() {
     const bool ipNeedsTick = internalPageView_.needsTick();
     const bool homeBlink = homeView_.tick(dt, policy.reduced());
     const bool homeNeedsTick = homeView_.needsTick();
-    if (!sideAnim && !fsAnim && !stageAnim && !omniAnim && !ipNeedsTick && !homeNeedsTick) {
+    if (hwnd_ && (pinPreviewOverlay_.isVisible() || folderPeekOverlay_.isVisible())) {
+        POINT curPt{};
+        if (GetCursorPos(&curPt)) {
+            ScreenToClient(hwnd_, &curPt);
+            const float curScale = dpiScaleFor(hwnd_);
+            const float cxDip = static_cast<float>(curPt.x) / curScale;
+            const float cyDip = static_cast<float>(curPt.y) / curScale;
+            const bool lDown = (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (folderPeekOverlay_.isVisible()) {
+                ChromeBox headRect;
+                for (const auto& fh : sidebarView_.lastLayout().folderHeadings) {
+                    if (fh.entry.folder.id == folderPeekOverlay_.folderId()) {
+                        headRect = fh.rect;
+                        break;
+                    }
+                }
+                folderPeekOverlay_.watchPointer(cxDip, cyDip, headRect, lDown);
+            }
+            if (pinPreviewOverlay_.isVisible()) {
+                const auto h = sidebarView_.hitTest(cxDip, cyDip);
+                if (h.kind != SidebarView::HitKind::PinSquare || h.tabId != pinPreviewOverlay_.targetTabId()) {
+                    pinPreviewOverlay_.endHover();
+                }
+            }
+        }
+    }
+
+    const bool sideChromeAnim = prefs_ ? sidebarView_.tick(dt, *prefs_, policy) : false;
+    const bool foldVisBefore = sidebarOpen_;
+    syncFoldVisibilityChange();
+    const bool foldVisChanged = (sidebarOpen_ != foldVisBefore);
+    const bool stripChromeAnim = tabStripView_.tick(dt, policy);
+    const bool previewAnim = pinPreviewOverlay_.tick(dt, policy);
+    const bool peekAnim = folderPeekOverlay_.tick(dt);
+    const bool hoverOverlayWatch = pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending() ||
+                                   folderPeekOverlay_.isVisible();
+    const bool switcherRevealTick = tabChrome_ ? tabChrome_->switcher().tick(dt) : false;
+    const bool switcherViewAnim = tabSwitcherView_.tick(dt, policy);
+    const bool switcherNeedsTick = tabChrome_ && (tabChrome_->switcher().isRevealPending() || switcherViewAnim);
+
+    if (!sideAnim && !fsAnim && !stageAnim && !omniAnim && !ipNeedsTick && !homeNeedsTick &&
+        !sideChromeAnim && !stripChromeAnim && !previewAnim && !peekAnim && !hoverOverlayWatch &&
+        !switcherNeedsTick) {
         KillTimer(hwnd_, kAnimTimerId);
     }
-    if (sideAnim || fsAnim || stageAnim || omniAnim || ipBlink || homeBlink) {
+    if (sideAnim || fsAnim || stageAnim || omniAnim || ipBlink || homeBlink || foldVisChanged ||
+        sideChromeAnim || stripChromeAnim || previewAnim || peekAnim || switcherRevealTick || switcherViewAnim) {
         renderFrame();
     }
 }
@@ -1929,14 +2546,17 @@ void MainWindow::syncActiveTabMode() {
 }
 
 bool MainWindow::shouldShowAddressLine() const noexcept {
-    // Show top AddressLine until explicitly disabled ("address.shown" = false) or until G5 TabBar renders active URLs.
-    return !prefs_ || prefs_->addressLine() || !prefs_->store().contains("address.shown");
+    // Render top-card toolbar pill whenever `addressLine()` is enabled in sidebar mode and either:
+    // - user explicitly placed it above page (`toolbar()`), or
+    // - sidebar is in `52` DIP `iconColumn` mode or folded away (`!sidebarOpen_`) so the address bar never vanishes.
+    return prefs_ && prefs_->addressLine() && effectiveSidebarMode() &&
+           (prefs_->toolbar() || !sidebarOpen_ || prefs_->iconColumn());
 }
 
 D2D1_RECT_F MainWindow::addressLineRectDip(float clientW, float stripH, bool showCardFrame,
                                            float sideW, bool rightSide) const noexcept {
     const auto cl = CaptionButtons::computeLayout(clientW, stripH, showCardFrame);
-    const float leftBound = (!rightSide && sideW > 0.0f) ? (sideW + 12.0f) : 12.0f;
+    const float leftBound = (!rightSide && sideW > 0.0f) ? (sideW + 12.0f) : 54.0f;
     const float rightBound = std::min(
         cl.minimize.left - 12.0f,
         (rightSide && sideW > 0.0f) ? (clientW - sideW - 12.0f) : (cl.minimize.left - 12.0f));
@@ -1998,7 +2618,7 @@ void MainWindow::executeAddressCommand(const core::AddressCommand& cmd) {
     } else if (cmd.id == "view.bookmarksBar" && prefs_) {
         prefs_->setBookmarksBar(!prefs_->bookmarksBar());
     } else if (cmd.id == "view.addressBar" && prefs_) {
-        prefs_->setAddressLine(!shouldShowAddressLine());
+        prefs_->setAddressLine(!prefs_->addressLine());
     } else if (cmd.id == "view.zoomIn") {
         tabManager_->zoomIn(tabManager_->activeTabId());
     } else if (cmd.id == "view.zoomOut") {
@@ -2141,6 +2761,7 @@ InternalPageView::Callbacks MainWindow::makeInternalPageCallbacks() {
         openUrlFromChrome(url, background, !background);
     };
     cb.onHistoryCleared = [this]() {
+        if (archive_) archive_->clear();
         if (siteSearch_) siteSearch_->forget();
         if (favicons_) favicons_->clearAll();
     };
@@ -2172,10 +2793,1302 @@ InternalPageView::Callbacks MainWindow::makeInternalPageCallbacks() {
     return cb;
 }
 
-bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
+double MainWindow::engineMonotonicSec() const noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return (qpcFreq_.QuadPart > 0) ? (static_cast<double>(now.QuadPart) / static_cast<double>(qpcFreq_.QuadPart)) : 0.0;
+}
+
+PopoverSide::Rect MainWindow::currentWorkAreaDip() const noexcept {
+    if (!hwnd_ || !IsWindow(hwnd_)) {
+        return {0.0f, 0.0f, 1280.0f, 800.0f};
+    }
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    const float scale = dpiScaleFor(hwnd_);
+    return {0.0f, 0.0f, std::max(1.0f, static_cast<float>(rc.right - rc.left) / scale),
+            std::max(1.0f, static_cast<float>(rc.bottom - rc.top) / scale)};
+}
+
+void MainWindow::writeClipboardTextUtf8(HWND hwnd, std::string_view text) {
+    const std::wstring w = WindowTitle::utf8ToWide(text);
+    const size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return;
+    void* ptr = GlobalLock(mem);
+    if (!ptr) {
+        GlobalFree(mem);
+        return;
+    }
+    std::memcpy(ptr, w.c_str(), bytes);
+    GlobalUnlock(mem);
+    if (OpenClipboard(hwnd)) {
+        EmptyClipboard();
+        if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+    } else {
+        GlobalFree(mem);
+    }
+}
+
+void MainWindow::syncFoldVisibilityChange() {
+    if (!prefs_ || !effectiveSidebarMode()) return;
+    const bool vis = sidebarView_.fold().sidebarVisible();
+    if (vis == sidebarOpen_) return;
+    sidebarOpen_ = vis;
+    const double targetW = sidebarOpen_ ? prefs_->columnWidth() : 0.0;
+    sidebarWidth_.setTarget(targetW, currentMotionPolicy());
+    ensureAnimTimer();
+}
+
+void MainWindow::selectTabFromChrome(uint64_t tabId) {
+    if (!tabManager_) return;
+    if (tabChrome_) {
+        tabChrome_->clearSelection();
+    }
+    tabManager_->selectTab(tabId);
+    syncActiveTabMode();
+    ensureAnimTimer();
+    renderFrame();
+}
+
+void MainWindow::closeTabFromChrome(uint64_t tabId) {
+    if (!tabManager_) return;
+    if (tabChrome_) {
+        tabChrome_->closeTab(tabId);
+    } else {
+        tabManager_->closeTab(tabId);
+    }
+    syncActiveTabMode();
+    ensureAnimTimer();
+    renderFrame();
+}
+
+void MainWindow::extendTabSelectionFromChrome(std::string_view chromeId,
+                                              bool shiftHeld,
+                                              bool ctrlHeld,
+                                              bool isPin) {
+    if (!tabChrome_) return;
+    if (isPin && !shiftHeld && ctrlHeld && prefs_ && prefs_->pinCommandOpensTab() && tabManager_) {
+        if (const auto* t = tabManager_->findTabByChromeId(chromeId)) {
+            if (tabChrome_->commandClickPin(t->id())) {
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
+        }
+    }
+    tabChrome_->extendSelection(chromeId, shiftHeld, ctrlHeld);
+    renderFrame();
+}
+
+void MainWindow::commitActiveInlineEdit() {
+    if (sidebarView_.isEditing()) {
+        sidebarView_.commitEdit();
+    }
+    if (tabStripView_.isEditing()) {
+        tabStripView_.commitEdit();
+    }
+}
+
+void MainWindow::cancelChromeDragInteractions() {
+    if (chromeCaptured_) {
+        chromeCaptured_ = false;
+        if (GetCapture() == hwnd_) {
+            ReleaseCapture();
+        }
+    }
+    if (prefs_) {
+        sidebarView_.cancelInteractions(*prefs_);
+    }
+    tabStripView_.cancelInteractions();
+}
+
+void MainWindow::wireChromeCallbacks() {
+    auto openAddressLine = [this]() {
+        if (!omniboxCtrl_) return;
+        homeView_.clearFocus();
+        internalPageView_.unfocusHunt();
+        omniboxCtrl_->openThisTab(true);
+        omniboxOverlay_.setFocused(true);
+        omniboxOverlay_.syncFromController(*omniboxCtrl_, true);
+        if (hwnd_) SetFocus(hwnd_);
+        ensureAnimTimer();
+        renderFrame();
+    };
+    auto openSiteInfo = [this]() {
+        if (!tabManager_ || !hwnd_) return;
+        const auto* t = tabManager_->activeTab();
+        if (!t) return;
+        const std::string raw = t->internalPage() ? t->internalPage()->url : t->url();
+        const auto ar = core::AtRest::make(raw);
+        std::string msg = raw.empty() ? std::string("Blank Page") : raw;
+        if (ar) {
+            msg += "\n\nSite: " + ar->name;
+            if (ar->warns()) msg += " (Unencrypted / Warning)";
+            else if (ar->kind == core::AtRestKind::Secure) msg += " (Encrypted connection)";
+        }
+        const std::wstring wMsg = WindowTitle::utf8ToWide(msg);
+        MessageBoxW(hwnd_, wMsg.c_str(), L"Site Information", MB_OK | MB_ICONINFORMATION);
+    };
+    auto openInternalSlug = [this](std::string_view url) {
+        if (!tabManager_) return;
+        if (const auto ip = core::InternalPage::parse(url)) {
+            tabManager_->openInternalPage(*ip, false);
+        }
+        syncActiveTabMode();
+        renderFrame();
+    };
+
+    SidebarView::Callbacks sb;
+    sb.onSelectTab = [this](uint64_t tid) { selectTabFromChrome(tid); };
+    sb.onCloseTab = [this](uint64_t tid) { closeTabFromChrome(tid); };
+    sb.onMiddleClickTab = [this](uint64_t tid) { closeTabFromChrome(tid); };
+    sb.onToggleMute = [this](uint64_t tid) {
+        if (tabManager_) tabManager_->toggleMute(tid);
+        renderFrame();
+    };
+    sb.onExtendSelection = [this](std::string_view cid, bool shift, bool ctrl) {
+        bool isPin = false;
+        if (tabManager_) {
+            if (const auto* t = tabManager_->findTabByChromeId(cid)) isPin = t->isPinned();
+        }
+        extendTabSelectionFromChrome(cid, shift, ctrl, isPin);
+    };
+    sb.onReturnPinHome = [this](uint64_t tid) {
+        if (tabChrome_) tabChrome_->goHome(tid);
+        syncActiveTabMode();
+        renderFrame();
+    };
+    sb.onCommitRenameTab = [this](uint64_t tid, std::string_view newTitle) {
+        if (!tabChrome_ || !tabManager_) return;
+        const auto* t = tabManager_->findTab(tid);
+        const std::string curUrl = t ? (t->internalPage() ? t->internalPage()->url : t->url()) : "";
+        if (t && !t->customName().has_value() && newTitle == curUrl) {
+            renderFrame();
+            return;
+        }
+        tabChrome_->renameTab(tid, newTitle);
+        renderFrame();
+    };
+    sb.onCommitPinLetter = [this](uint64_t tid, std::string_view newLetter) {
+        if (tabChrome_) tabChrome_->setPinLetter(tid, newLetter);
+        renderFrame();
+    };
+    sb.onRequestModalPinOrTabEdit = [this](uint64_t tid) {
+        if (!tabManager_) return;
+        if (const auto* t = tabManager_->findTab(tid); t && t->isPinned()) {
+            if (tabChrome_) tabChrome_->goHome(tid);
+            renderFrame();
+        }
+    };
+    sb.onToggleFolder = [this](std::string_view folderId) {
+        if (!tabChrome_ || !pinFolders_) return;
+        for (const auto& f : pinFolders_->spaceFolders(activeSpaceId_)) {
+            if (f.id == folderId) {
+                tabChrome_->setPinFolderFolded(folderId, !f.collapsed);
+                break;
+            }
+        }
+        renderFrame();
+    };
+    sb.onCommitRenameFolder = [this](std::string_view folderId, std::string_view newName) {
+        if (tabChrome_) tabChrome_->renamePinFolder(folderId, newName);
+        renderFrame();
+    };
+    sb.onOpenFeedItem = [this](std::string_view, std::string_view url) {
+        if (!tabManager_ || url.empty()) return;
+        tabManager_->newTab(url, {.select = true});
+        syncActiveTabMode();
+        renderFrame();
+    };
+    sb.onToggleGroup = [this](std::string_view groupId) {
+        if (!tabChrome_) return;
+        if (const auto* g = tabChrome_->findTabGroup(groupId)) {
+            tabChrome_->setTabGroupCollapsed(groupId, !g->collapsed);
+            ensureAnimTimer();
+            renderFrame();
+        }
+    };
+    sb.onCommitRenameGroup = [this](std::string_view groupId, std::string_view newName) {
+        if (tabChrome_) tabChrome_->renameTabGroup(groupId, newName);
+        renderFrame();
+    };
+    sb.onClearTabs = [this]() {
+        if (tabChrome_) tabChrome_->clearTabs();
+        syncActiveTabMode();
+        renderFrame();
+    };
+    sb.onNewTab = [this]() {
+        if (tabManager_) tabManager_->newTab("", {.select = true});
+        syncActiveTabMode();
+        renderFrame();
+    };
+    sb.onOpenAddressBar = openAddressLine;
+    sb.onOpenSiteCard = openSiteInfo;
+    sb.onBack = [this]() {
+        if (tabManager_) tabManager_->goBack(tabManager_->activeTabId(), false);
+    };
+    sb.onForward = [this]() {
+        if (tabManager_) tabManager_->goForward(tabManager_->activeTabId());
+    };
+    sb.onReload = [this]() {
+        if (!tabManager_) return;
+        const auto* act = tabManager_->activeTab();
+        if (act && act->isLoading()) tabManager_->stop(act->id());
+        else tabManager_->reload(tabManager_->activeTabId(), false);
+    };
+    sb.onLogoHome = [openInternalSlug]() { openInternalSlug("search://home"); };
+    sb.onToggleFold = [this]() { toggleSidebar(); };
+    sb.onBookmarksDoor = [this, openInternalSlug]() {
+        if (prefs_) {
+            prefs_->setBookmarksBar(!prefs_->bookmarksBar());
+            ensureAnimTimer();
+            renderFrame();
+        } else {
+            openInternalSlug("search://bookmarks");
+        }
+    };
+    sb.onDownloadsDoor = [openInternalSlug]() { openInternalSlug("search://downloads"); };
+    sb.onContextMenu = [this](const SidebarView::HitTarget& target, float xDip, float yDip) {
+        handleSidebarContextMenu(target, xDip, yDip);
+    };
+    sb.onWidthChanged = [this]() {
+        if (!prefs_) return;
+        const double targetW = effectiveSidebarMode() && sidebarOpen_ ? prefs_->columnWidth() : 0.0;
+        if (sidebarView_.isResizing()) {
+            sidebarWidth_.snap(targetW);
+        } else {
+            sidebarWidth_.setTarget(targetW, currentMotionPolicy());
+            ensureAnimTimer();
+        }
+        renderFrame();
+    };
+    sb.onTabDropped = [this](uint64_t tid, float xDip, float yDip) {
+        handleTabDroppedFromChrome(tid, xDip, yDip, true);
+    };
+    sidebarView_.setCallbacks(std::move(sb));
+
+    TabStripView::Callbacks ts;
+    ts.onSelectTab = [this](uint64_t tid) { selectTabFromChrome(tid); };
+    ts.onCloseTab = [this](uint64_t tid) { closeTabFromChrome(tid); };
+    ts.onMiddleClickTab = [this](uint64_t tid) { closeTabFromChrome(tid); };
+    ts.onToggleMute = [this](uint64_t tid) {
+        if (tabManager_) tabManager_->toggleMute(tid);
+        renderFrame();
+    };
+    ts.onExtendSelection = [this](std::string_view cid, bool shift, bool ctrl) {
+        bool isPin = false;
+        if (tabManager_) {
+            if (const auto* t = tabManager_->findTabByChromeId(cid)) isPin = t->isPinned();
+        }
+        extendTabSelectionFromChrome(cid, shift, ctrl, isPin);
+    };
+    ts.onCommitRenameTab = [this](uint64_t tid, std::string_view newTitle) {
+        if (!tabChrome_ || !tabManager_) return;
+        const auto* t = tabManager_->findTab(tid);
+        const std::string curUrl = t ? (t->internalPage() ? t->internalPage()->url : t->url()) : "";
+        if (t && !t->customName().has_value() && newTitle == curUrl) {
+            renderFrame();
+            return;
+        }
+        tabChrome_->renameTab(tid, newTitle);
+        renderFrame();
+    };
+    ts.onToggleGroup = [this](std::string_view groupId) {
+        if (!tabChrome_) return;
+        if (const auto* g = tabChrome_->findTabGroup(groupId)) {
+            tabChrome_->setTabGroupCollapsed(groupId, !g->collapsed);
+            ensureAnimTimer();
+            renderFrame();
+        }
+    };
+    ts.onCommitRenameGroup = [this](std::string_view groupId, std::string_view newName) {
+        if (tabChrome_) tabChrome_->renameTabGroup(groupId, newName);
+        renderFrame();
+    };
+    ts.onNewTab = [this]() {
+        if (tabManager_) tabManager_->newTab("", {.select = true});
+        syncActiveTabMode();
+        renderFrame();
+    };
+    ts.onOpenAddressBar = openAddressLine;
+    ts.onOpenSiteCard = openSiteInfo;
+    ts.onBack = [this]() {
+        if (tabManager_) tabManager_->goBack(tabManager_->activeTabId(), false);
+    };
+    ts.onForward = [this]() {
+        if (tabManager_) tabManager_->goForward(tabManager_->activeTabId());
+    };
+    ts.onReload = [this]() {
+        if (!tabManager_) return;
+        const auto* act = tabManager_->activeTab();
+        if (act && act->isLoading()) tabManager_->stop(act->id());
+        else tabManager_->reload(tabManager_->activeTabId(), false);
+    };
+    ts.onLogoHome = [openInternalSlug]() { openInternalSlug("search://home"); };
+    ts.onToggleSidebar = [this]() {
+        if (!prefs_) return;
+        prefs_->setSidebar(true);
+        syncFromPreferences(false);
+    };
+    ts.onBookmarksDoor = [this, openInternalSlug]() {
+        if (prefs_) {
+            prefs_->setBookmarksBar(!prefs_->bookmarksBar());
+            ensureAnimTimer();
+            renderFrame();
+        } else {
+            openInternalSlug("search://bookmarks");
+        }
+    };
+    ts.onDownloadsDoor = [openInternalSlug]() { openInternalSlug("search://downloads"); };
+    ts.onContextMenu = [this](const TabStripView::HitTarget& target, float xDip, float yDip) {
+        handleTabStripContextMenu(target, xDip, yDip);
+    };
+    ts.onTabDropped = [this](uint64_t tid, float xDip, float yDip) {
+        handleTabDroppedFromChrome(tid, xDip, yDip, false);
+    };
+    tabStripView_.setCallbacks(std::move(ts));
+
+    PlayerView::Callbacks pv;
+    pv.onGoToPlayer = [this](uint64_t tid) {
+        if (playerCtrl_) {
+            playerCtrl_->goToPlayer(tid);
+        } else if (tabManager_) {
+            tabManager_->selectTab(tid);
+        }
+        syncActiveTabMode();
+        renderFrame();
+    };
+    pv.onToggleStill = [this](uint64_t tid) {
+        if (!playerCtrl_ || !tabManager_) return;
+        if (const auto* t = tabManager_->findTab(tid)) {
+            if (t->isStilled()) playerCtrl_->playAgain(tid);
+            else playerCtrl_->still(tid);
+        }
+        renderFrame();
+    };
+    pv.onPutAway = [this](uint64_t tid) { closeTabFromChrome(tid); };
+    playerView_.setCallbacks(std::move(pv));
+
+    TabSwitcherView::Callbacks sw;
+    sw.onPick = [this](std::string_view) { commitTabSwitcher(); };
+    sw.onCancel = [this]() { cancelTabSwitcher(); };
+    tabSwitcherView_.setCallbacks(std::move(sw));
+}
+
+void MainWindow::handleTabDroppedFromChrome(uint64_t draggedTabId, float xDip, float yDip, bool fromSidebar) {
+    if (!tabChrome_ || !tabManager_) return;
+    const engine::Tab* dragged = tabManager_->findTab(draggedTabId);
+    if (!dragged) return;
+    const std::vector<std::string> carried = tabChrome_->carriedChromeIds(dragged->chromeId());
+    if (carried.empty()) return;
+
+    if (fromSidebar) {
+        const auto& layout = sidebarView_.lastLayout();
+        if (!layout.pinSquares.empty() && yDip <= layout.pinSquares.back().rect.bottom + 10.0f) {
+            size_t slot = layout.pinSquares.size();
+            float bestDist = 1e9f;
+            for (size_t i = 0; i < layout.pinSquares.size(); ++i) {
+                const float d = std::hypot(xDip - layout.pinSquares[i].rect.midX(),
+                                           yDip - layout.pinSquares[i].rect.midY());
+                if (d < bestDist) {
+                    bestDist = d;
+                    slot = (xDip > layout.pinSquares[i].rect.midX()) ? (i + 1) : i;
+                }
+            }
+            if (dragged->isPinned() || tabChrome_->pinsByDrag(draggedTabId)) {
+                tabChrome_->pinDropped(draggedTabId, false, slot);
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
+        }
+
+        // Folder heading drop
+        for (const auto& fh : layout.folderHeadings) {
+            if (fh.rect.contains(xDip, yDip) && !fh.entry.isLive) {
+                if (dragged->isPinned()) {
+                    tabChrome_->movePins(carried, fh.entry.folder.id, std::nullopt, false);
+                } else if (tabChrome_->pinsByDrag(draggedTabId)) {
+                    tabChrome_->pinDropped(draggedTabId, true, 0, fh.entry.folder.id);
+                }
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
+        }
+
+        // Group heading / band drop via TabChromeState::resolveGroupDrop
+        std::optional<std::string_view> hitGroupHeadingId;
+        for (const auto& gh : layout.groupHeadings) {
+            if (gh.headingRect.contains(xDip, yDip)) {
+                hitGroupHeadingId = gh.group.id;
+                break;
+            }
+        }
+        if (hitGroupHeadingId.has_value()) {
+            tabChrome_->moveToGroup(carried, *hitGroupHeadingId, std::nullopt, false, dragged->isPairedOff());
+            syncActiveTabMode();
+            renderFrame();
+            return;
+        }
+
+        for (const auto& rr : layout.rows) {
+            if (!rr.rect.contains(xDip, yDip) || rr.tab.tabId == draggedTabId) continue;
+            const bool after = yDip > rr.rect.midY();
+            if (rr.isListedPin) {
+                if (dragged->isPinned()) {
+                    tabChrome_->movePins(carried, rr.tab.pinFolderId, rr.tab.chromeId, after);
+                } else if (tabChrome_->pinsByDrag(draggedTabId)) {
+                    size_t idx = 0;
+                    for (const auto& item : layout.rows) {
+                        if (!item.isListedPin) break;
+                        if (item.tab.tabId == rr.tab.tabId) {
+                            if (after) ++idx;
+                            break;
+                        }
+                        ++idx;
+                    }
+                    tabChrome_->pinDropped(draggedTabId, true, idx, rr.tab.pinFolderId);
+                }
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
+            if (rr.tab.groupId.has_value()) {
+                if (dragged->groupId() == rr.tab.groupId && carried.size() == 1) {
+                    tabChrome_->moveWithinGroup(carried, *rr.tab.groupId, rr.tab.chromeId, after);
+                } else {
+                    tabChrome_->moveToGroup(carried, *rr.tab.groupId, rr.tab.chromeId, after, dragged->isPairedOff());
+                }
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
+            // Dropped over a loose tab row
+            if (dragged->isPinned()) {
+                tabChrome_->unpinDropped(draggedTabId, tabManager_->tabs().size());
+            } else if (dragged->groupId().has_value()) {
+                tabChrome_->moveOutOfGroup(carried, after ? std::nullopt : std::optional<std::string_view>(rr.tab.chromeId));
+            } else {
+                tabChrome_->moveLooseTabs(carried, rr.tab.chromeId, after);
+            }
+            syncActiveTabMode();
+            renderFrame();
+            return;
+        }
+
+        if (layout.dropZoneRect.contains(xDip, yDip)) {
+            if (const auto destGrp = core::TabChromeState::resolveGroupDrop(
+                    xDip, yDip, layout.groupDropFrames, tabChrome_->tabGroups(), dragged->chromeId(), true)) {
+                tabChrome_->moveToGroup(carried, destGrp->groupId, destGrp->memberId, destGrp->after,
+                                        dragged->isPairedOff());
+            } else if (dragged->isPinned()) {
+                tabChrome_->unpinDropped(draggedTabId, tabManager_->tabs().size());
+            } else if (dragged->groupId().has_value()) {
+                tabChrome_->moveOutOfGroup(carried, std::nullopt);
+            } else {
+                tabChrome_->moveLooseTabs(carried, std::nullopt, true);
+            }
+            syncActiveTabMode();
+            renderFrame();
+        }
+        return;
+    }
+
+    // Horizontal TabStripView drop resolution
+    const auto& stripLayout = tabStripView_.lastLayout();
+    for (size_t i = 0; i < stripLayout.pinnedPills.size(); ++i) {
+        const auto& pp = stripLayout.pinnedPills[i];
+        if (pp.rect.contains(xDip, yDip) && pp.tab.tabId != draggedTabId) {
+            if (dragged->isPinned() || tabChrome_->pinsByDrag(draggedTabId)) {
+                tabChrome_->pinDropped(draggedTabId, false, i);
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
+        }
+    }
+    for (const auto& gh : stripLayout.groupHeadings) {
+        if (gh.headingRect.contains(xDip, yDip)) {
+            tabChrome_->moveToGroup(carried, gh.group.id, std::nullopt, false, dragged->isPairedOff());
+            syncActiveTabMode();
+            renderFrame();
+            return;
+        }
+    }
+    for (const auto& lp : stripLayout.loosePills) {
+        if (!lp.rect.contains(xDip, yDip) || lp.tab.tabId == draggedTabId) continue;
+        const bool after = xDip > lp.rect.midX();
+        if (lp.tab.groupId.has_value()) {
+            if (dragged->groupId() == lp.tab.groupId && carried.size() == 1) {
+                tabChrome_->moveWithinGroup(carried, *lp.tab.groupId, lp.tab.chromeId, after);
+            } else {
+                tabChrome_->moveToGroup(carried, *lp.tab.groupId, lp.tab.chromeId, after, dragged->isPairedOff());
+            }
+        } else if (dragged->isPinned()) {
+            tabChrome_->unpinDropped(draggedTabId, tabManager_->tabs().size());
+        } else if (dragged->groupId().has_value()) {
+            tabChrome_->moveOutOfGroup(carried, after ? std::nullopt : std::optional<std::string_view>(lp.tab.chromeId));
+        } else {
+            tabChrome_->moveLooseTabs(carried, lp.tab.chromeId, after);
+        }
+        syncActiveTabMode();
+        renderFrame();
+        return;
+    }
+}
+
+void MainWindow::showColumnContextMenu(float xDip, float yDip) {
+    if (!prefs_ || !hwnd_) return;
+    const std::string clip = TabChromeMenus::readClipboardTextUtf8(hwnd_);
+    const auto entries = TabChromeMenus::buildColumnMenu(*prefs_, !sidebarOpen_, false, clip);
+    TabChromeMenus::showMenu(hwnd_, xDip, yDip, dpiScaleFor(hwnd_), entries,
+                             [this](const ChromeMenuEntry& chosen) { executeChromeMenuAction(chosen); });
+}
+
+void MainWindow::showHelmContextMenu(bool isReload, bool isBack, float xDip, float yDip) {
+    if (!tabManager_ || !hwnd_) return;
+    const auto* act = tabManager_->activeTab();
+    if (isReload) {
+        if (!act || act->isLoading() || !act->isWeb()) return;
+        const auto entries = TabChromeMenus::buildReloadMenu();
+        TabChromeMenus::showMenu(hwnd_, xDip, yDip, dpiScaleFor(hwnd_), entries,
+                                 [this](const ChromeMenuEntry& chosen) { executeChromeMenuAction(chosen); });
+        return;
+    }
+    (void)isBack;
+}
+
+void MainWindow::showTabContextMenu(uint64_t tabId, bool horizontalStrip, float xDip, float yDip) {
+    if (!tabManager_ || !tabChrome_ || !prefs_ || !hwnd_) return;
+    const auto spaceFolders = pinFolders_ ? pinFolders_->spaceFolders(activeSpaceId_) : std::vector<models::PinFolder>{};
+    const auto entries =
+        TabChromeMenus::buildTabMenu(*tabManager_, *tabChrome_, *prefs_, spaceFolders, tabId, horizontalStrip);
+    TabChromeMenus::showMenu(hwnd_, xDip, yDip, dpiScaleFor(hwnd_), entries,
+                             [this](const ChromeMenuEntry& chosen) { executeChromeMenuAction(chosen); });
+}
+
+void MainWindow::handleSidebarContextMenu(const SidebarView::HitTarget& target, float xDip, float yDip) {
+    if (!hwnd_) return;
+    pinPreviewOverlay_.dismiss();
+    folderPeekOverlay_.dismiss();
+    using K = SidebarView::HitKind;
+    switch (target.kind) {
+    case K::PinSquare:
+    case K::ListedPinRow:
+    case K::LooseRow:
+    case K::IconTile:
+        showTabContextMenu(target.tabId, false, xDip, yDip);
+        return;
+    case K::PinFolderHeading:
+        if (pinFolders_) {
+            const auto spaceFolders = pinFolders_->spaceFolders(activeSpaceId_);
+            for (const auto& f : spaceFolders) {
+                if (f.id == target.itemId) {
+                    contextMenuFolderId_ = f.id;
+                    const auto entries = TabChromeMenus::buildFolderMenu(f, spaceFolders);
+                    TabChromeMenus::showMenu(hwnd_, xDip, yDip, dpiScaleFor(hwnd_), entries,
+                                             [this](const ChromeMenuEntry& chosen) { executeChromeMenuAction(chosen); });
+                    contextMenuFolderId_.clear();
+                    return;
+                }
+            }
+        }
+        return;
+    case K::GroupHeading:
+        if (tabChrome_) {
+            if (const auto* g = tabChrome_->findTabGroup(target.itemId)) {
+                const auto entries = TabChromeMenus::buildGroupMenu(*g);
+                TabChromeMenus::showMenu(hwnd_, xDip, yDip, dpiScaleFor(hwnd_), entries,
+                                         [this](const ChromeMenuEntry& chosen) { executeChromeMenuAction(chosen); });
+            }
+        }
+        return;
+    case K::HelmBack:
+        showHelmContextMenu(false, true, xDip, yDip);
+        return;
+    case K::HelmForward:
+        showHelmContextMenu(false, false, xDip, yDip);
+        return;
+    case K::HelmReload:
+        showHelmContextMenu(true, false, xDip, yDip);
+        return;
+    case K::DragStrip:
+    case K::FoldDoor:
+    case K::FootProfile:
+    case K::FootSpaceDot:
+    case K::FootSpaceButton:
+    case K::FootBookmarks:
+    case K::FootDownloads:
+    case K::FootExtensions:
+    case K::None:
+        showColumnContextMenu(xDip, yDip);
+        return;
+    default:
+        return;
+    }
+}
+
+void MainWindow::handleTabStripContextMenu(const TabStripView::HitTarget& target, float xDip, float yDip) {
+    if (!hwnd_) return;
+    using K = TabStripView::HitKind;
+    switch (target.kind) {
+    case K::PinnedTab:
+    case K::TabPill:
+        showTabContextMenu(target.tabId, true, xDip, yDip);
+        return;
+    case K::GroupHeading:
+        if (tabChrome_) {
+            if (const auto* g = tabChrome_->findTabGroup(target.itemId)) {
+                const auto entries = TabChromeMenus::buildGroupMenu(*g);
+                TabChromeMenus::showMenu(hwnd_, xDip, yDip, dpiScaleFor(hwnd_), entries,
+                                         [this](const ChromeMenuEntry& chosen) { executeChromeMenuAction(chosen); });
+            }
+        }
+        return;
+    case K::HelmBack:
+        showHelmContextMenu(false, true, xDip, yDip);
+        return;
+    case K::HelmForward:
+        showHelmContextMenu(false, false, xDip, yDip);
+        return;
+    case K::HelmReload:
+        showHelmContextMenu(true, false, xDip, yDip);
+        return;
+    case K::DragStrip:
+    case K::NewTabPlus:
+    case K::None:
+        showColumnContextMenu(xDip, yDip);
+        return;
+    default:
+        return;
+    }
+}
+
+void MainWindow::executeChromeMenuAction(const ChromeMenuEntry& chosen) {
+    if (!prefs_ || !tabManager_ || !tabChrome_) return;
+    using A = ChromeMenuAction;
+    const uint64_t tid = chosen.tabId != 0 ? chosen.tabId : tabManager_->activeTabId();
+    const bool sidebarVisible = effectiveSidebarMode() && sidebarOpen_;
+    const bool pickedGroup = !tabChrome_->selectedChromeIds().empty();
+    const auto openInternal = [this](std::string_view url) {
+        if (const auto ip = core::InternalPage::parse(url)) {
+            tabManager_->openInternalPage(*ip, false);
+        }
+    };
+
+    switch (chosen.action) {
+    case A::NewTab:
+        tabManager_->newTab("", {.select = true});
+        break;
+    case A::NewFolder:
+        if (const auto fid = tabChrome_->newPinFolder("New Folder")) {
+            if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Folder");
+        }
+        break;
+    case A::NewLiveFolder:
+        if (const auto fid = tabChrome_->newPinFolder("New Live Folder")) {
+            if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Live Folder");
+        }
+        break;
+    case A::PasteAndGo: {
+        const std::string clip = TabChromeMenus::readClipboardTextUtf8(hwnd_);
+        if (TabChromeMenus::isPasteableAddress(clip)) {
+            openUrlFromChrome(clip, false, true);
+        }
+        break;
+    }
+    case A::ToggleFold:
+        toggleSidebar();
+        return;
+    case A::ToggleSidebarMode:
+        prefs_->setSidebar(!prefs_->sidebar());
+        syncFromPreferences(false);
+        break;
+    case A::ToggleAddressLine:
+        prefs_->setAddressLine(!prefs_->addressLine());
+        break;
+    case A::ToggleBookmarksBar:
+        prefs_->setBookmarksBar(!prefs_->bookmarksBar());
+        break;
+    case A::ToggleShowPlayer:
+        prefs_->setShowsPlayer(!prefs_->showsPlayer());
+        break;
+    case A::TogglePinPreviews:
+        prefs_->setPinPreviews(!prefs_->pinPreviews());
+        if (!prefs_->pinPreviews()) pinPreviewOverlay_.dismiss();
+        break;
+    case A::ToggleFolderPeek:
+        prefs_->setPinFolderPeek(!prefs_->pinFolderPeek());
+        if (!prefs_->pinFolderPeek()) folderPeekOverlay_.dismiss();
+        break;
+    case A::OpenSidebarSettings:
+        openInternal("search://settings");
+        break;
+
+    case A::GroupNewWithTab: {
+        std::vector<uint64_t> ids;
+        if (pickedGroup) {
+            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+                if (const auto* t = tabManager_->findTabByChromeId(cid)) ids.push_back(t->id());
+            }
+            tabChrome_->clearSelection();
+        } else if (tid != 0) {
+            ids.push_back(tid);
+        }
+        if (const auto gid = tabChrome_->addTabGroup("Group", ids)) {
+            if (sidebarVisible) sidebarView_.beginRenameGroup(*gid, "Group");
+            else if (!effectiveSidebarMode()) tabStripView_.beginRenameGroup(*gid, "Group");
+        }
+        break;
+    }
+    case A::GroupAddTabToExisting: {
+        std::vector<std::string> carried;
+        if (pickedGroup) carried = tabChrome_->pickedChromeIds();
+        else if (const auto* t = tabManager_->findTab(tid)) carried.push_back(t->chromeId());
+        tabChrome_->clearSelection();
+        tabChrome_->moveToGroup(carried, chosen.targetId);
+        break;
+    }
+    case A::GroupRemoveTab: {
+        if (const auto* t = tabManager_->findTab(tid)) {
+            tabChrome_->moveOutOfGroup({t->chromeId()}, std::nullopt);
+        }
+        break;
+    }
+
+    case A::PinSquare:
+        if (pickedGroup) {
+            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+                if (const auto* t = tabManager_->findTabByChromeId(cid)) tabChrome_->pin(t->id(), false);
+            }
+            tabChrome_->clearSelection();
+        } else {
+            tabChrome_->pin(tid, false);
+        }
+        break;
+    case A::PinListed:
+        if (pickedGroup) {
+            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+                if (const auto* t = tabManager_->findTabByChromeId(cid)) tabChrome_->pin(t->id(), true);
+            }
+            tabChrome_->clearSelection();
+        } else {
+            tabChrome_->pin(tid, true);
+        }
+        break;
+    case A::Unpin:
+        if (pickedGroup) {
+            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+                if (const auto* t = tabManager_->findTabByChromeId(cid)) tabChrome_->unpin(t->id());
+            }
+            tabChrome_->clearSelection();
+        } else {
+            tabChrome_->unpin(tid);
+        }
+        break;
+    case A::PinDelete:
+        tabChrome_->unpin(tid);
+        tabChrome_->closeRaw(tid);
+        break;
+    case A::PinReturnHome:
+        tabChrome_->goHome(tid);
+        break;
+    case A::PinEditLetter:
+        if (const auto* t = tabManager_->findTab(tid); t && sidebarVisible) {
+            sidebarView_.beginEditPinLetter(tid, t->pinLetter().value_or(""));
+            if (hwnd_) SetFocus(hwnd_);
+        }
+        break;
+    case A::PinRehomeCurrentUrl:
+        tabChrome_->rehome(tid);
+        break;
+    case A::PinToggleEverywhere:
+        if (const auto* t = tabManager_->findTab(tid)) {
+            if (t->pinEverywhere()) tabChrome_->keepHere(tid);
+            else tabChrome_->shareEverywhere(tid);
+        }
+        break;
+    case A::PinToggleRowOrSquare:
+        if (const auto* t = tabManager_->findTab(tid)) {
+            tabChrome_->setListed(tid, !t->pinListed());
+        }
+        break;
+    case A::MovePinToFolder: {
+        std::vector<std::string> ids;
+        if (pickedGroup) ids = tabChrome_->pickedChromeIds();
+        else if (const auto* t = tabManager_->findTab(tid)) ids.push_back(t->chromeId());
+        tabChrome_->clearSelection();
+        tabChrome_->movePins(ids, chosen.targetId, std::nullopt, false);
+        break;
+    }
+    case A::RemovePinFromFolder: {
+        std::vector<std::string> ids;
+        if (pickedGroup) ids = tabChrome_->pickedChromeIds();
+        else if (const auto* t = tabManager_->findTab(tid)) ids.push_back(t->chromeId());
+        tabChrome_->clearSelection();
+        tabChrome_->movePins(ids, std::nullopt, std::nullopt, false);
+        break;
+    }
+    case A::NewFolderWithPins: {
+        std::optional<uint64_t> firstPin = tid != 0 ? std::optional<uint64_t>(tid) : std::nullopt;
+        if (const auto fid = tabChrome_->newPinFolder("New Folder", std::nullopt, firstPin)) {
+            if (pickedGroup) {
+                tabChrome_->movePins(tabChrome_->pickedChromeIds(), *fid, std::nullopt, false);
+                tabChrome_->clearSelection();
+            }
+            if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Folder");
+        }
+        break;
+    }
+
+    case A::RenameTab:
+        if (const auto* t = tabManager_->findTab(tid)) {
+            if (sidebarVisible) sidebarView_.beginRenameTab(tid, t->label());
+            else if (!effectiveSidebarMode()) tabStripView_.beginRenameTab(tid, t->label());
+            if (hwnd_) SetFocus(hwnd_);
+        }
+        break;
+    case A::DuplicateTab:
+        tabChrome_->duplicateTab(tid);
+        break;
+    case A::SiteInfo:
+        if (const auto* t = tabManager_->findTab(tid)) {
+            const std::string raw = t->internalPage() ? t->internalPage()->url : t->url();
+            const std::wstring wMsg = WindowTitle::utf8ToWide(raw.empty() ? "Blank Page" : raw);
+            MessageBoxW(hwnd_, wMsg.c_str(), L"Site Information", MB_OK | MB_ICONINFORMATION);
+        }
+        break;
+    case A::CopyAddress:
+    case A::CopyMarkdownLink:
+    case A::CopyCleanLink: {
+        if (pickedGroup && chosen.action == A::CopyAddress) {
+            std::string joined;
+            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+                if (const auto* t = tabManager_->findTabByChromeId(cid)) {
+                    const std::string u = t->internalPage() ? t->internalPage()->url : t->url();
+                    if (!u.empty()) {
+                        if (!joined.empty()) joined.push_back('\n');
+                        joined += u;
+                    }
+                }
+            }
+            if (!joined.empty()) writeClipboardTextUtf8(hwnd_, joined);
+        } else if (const auto* t = tabManager_->findTab(tid)) {
+            std::string u = t->internalPage() ? t->internalPage()->url : t->url();
+            if (chosen.action == A::CopyCleanLink) {
+                if (const size_t q = u.find_first_of("?#"); q != std::string::npos) {
+                    u.resize(q);
+                }
+            } else if (chosen.action == A::CopyMarkdownLink) {
+                u = "[" + t->label() + "](" + u + ")";
+            }
+            writeClipboardTextUtf8(hwnd_, u);
+        }
+        break;
+    }
+    case A::ToggleMute:
+        if (pickedGroup) {
+            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+                if (const auto* t = tabManager_->findTabByChromeId(cid)) tabManager_->toggleMute(t->id());
+            }
+        } else {
+            tabManager_->toggleMute(tid);
+        }
+        break;
+    case A::PutToSleep:
+        if (pickedGroup) {
+            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+                if (const auto* t = tabManager_->findTabByChromeId(cid)) tabManager_->sleepTabNow(t->id());
+            }
+        } else {
+            tabManager_->sleepTabNow(tid);
+        }
+        break;
+    case A::PutAway:
+    case A::CloseTab:
+        if (pickedGroup) {
+            tabChrome_->closePickedTabs();
+        } else {
+            tabChrome_->closeTab(tid);
+        }
+        break;
+    case A::CloseOtherTabs:
+        tabChrome_->closeOtherTabs(tid);
+        break;
+    case A::CloseTabsBelow:
+        tabChrome_->closeTabsBelow(tid);
+        break;
+    case A::ReopenClosed:
+        tabChrome_->reopen();
+        break;
+
+    case A::RenameFolder:
+        if (pinFolders_ && sidebarVisible) {
+            for (const auto& f : pinFolders_->spaceFolders(activeSpaceId_)) {
+                if (f.id == chosen.targetId) {
+                    sidebarView_.beginRenameFolder(f.id, f.name);
+                    if (hwnd_) SetFocus(hwnd_);
+                    break;
+                }
+            }
+        }
+        break;
+    case A::ToggleCollapseFolder:
+        if (pinFolders_) {
+            for (const auto& f : pinFolders_->spaceFolders(activeSpaceId_)) {
+                if (f.id == chosen.targetId) {
+                    tabChrome_->setPinFolderFolded(f.id, !f.collapsed);
+                    break;
+                }
+            }
+        }
+        break;
+    case A::RefreshLiveFolder:
+        if (liveFolders_) liveFolders_->refreshFolder(activeSpaceId_, chosen.targetId);
+        break;
+    case A::NewFolderInside:
+        if (const auto fid = tabChrome_->newPinFolder("New Folder", chosen.targetId)) {
+            if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Folder");
+        }
+        break;
+    case A::NewLiveFolderInside:
+        if (const auto fid = tabChrome_->newPinFolder("New Live Folder", chosen.targetId)) {
+            if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Live Folder");
+        }
+        break;
+    case A::MoveFolderToTop:
+        tabChrome_->movePinFolder(chosen.targetId, core::PinTree::FolderPlace{std::nullopt, std::nullopt});
+        break;
+    case A::MoveFolderInto: {
+        if (!contextMenuFolderId_.empty() && !chosen.targetId.empty() &&
+            contextMenuFolderId_ != chosen.targetId) {
+            tabChrome_->movePinFolder(contextMenuFolderId_, core::PinTree::FolderPlace{chosen.targetId, std::nullopt});
+        }
+        break;
+    }
+    case A::DeleteFolder:
+        tabChrome_->deletePinFolder(chosen.targetId);
+        break;
+
+    case A::NewTabInGroup:
+        tabChrome_->newTabInGroup(chosen.targetId, "", true);
+        break;
+    case A::RenameGroup:
+        if (const auto* g = tabChrome_->findTabGroup(chosen.targetId)) {
+            if (sidebarVisible) sidebarView_.beginRenameGroup(g->id, g->name);
+            else if (!effectiveSidebarMode()) tabStripView_.beginRenameGroup(g->id, g->name);
+            if (hwnd_) SetFocus(hwnd_);
+        }
+        break;
+    case A::ToggleCollapseGroup:
+        if (const auto* g = tabChrome_->findTabGroup(chosen.targetId)) {
+            tabChrome_->setTabGroupCollapsed(g->id, !g->collapsed);
+        }
+        break;
+    case A::SetGroupColour:
+        tabChrome_->setTabGroupColour(chosen.targetId, chosen.intParam >= 0 ? std::optional<int>(chosen.intParam)
+                                                                            : std::nullopt);
+        break;
+    case A::UngroupTabs:
+        tabChrome_->removeTabGroup(chosen.targetId);
+        break;
+    case A::CloseGroup:
+        tabChrome_->closeTabGroup(chosen.targetId);
+        break;
+
+    case A::ReloadNormal:
+        tabManager_->reload(tid, false);
+        break;
+    case A::ReloadFromOrigin:
+        tabManager_->reload(tid, true);
+        break;
+    case A::ReopenGhostIndex:
+        if (chosen.intParam >= 0) {
+            tabChrome_->reopenGhostAt(static_cast<size_t>(chosen.intParam));
+        }
+        break;
+    case A::OpenHistoryPage:
+        openInternal("search://history");
+        break;
+    case A::OpenDownloadsPage:
+        openInternal("search://downloads");
+        break;
+    case A::OpenArchivePage:
+        openInternal("search://archive");
+        break;
+    case A::ClearHistory:
+        if (history_) history_->clearAll();
+        if (archive_) archive_->clear();
+        break;
+    case A::NavigateHistoryIndex:
+    case A::None:
+    case A::Separator:
+        break;
+    }
+
+    syncActiveTabMode();
+    ensureAnimTimer();
+    renderFrame();
+}
+
+void MainWindow::updateChromeHoverOverlays(float xDip, float yDip, bool leftButtonDown) {
+    if (!prefs_ || !tabManager_ || !tabChrome_ || !effectiveSidebarMode() || !sidebarOpen_ ||
+        fullScreen_.isPageFullScreen()) {
+        if (pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending()) pinPreviewOverlay_.dismiss();
+        if (folderPeekOverlay_.isVisible()) folderPeekOverlay_.dismiss();
+        return;
+    }
+
+    const auto& layout = sidebarView_.lastLayout();
+    const SidebarView::HitTarget hit = sidebarView_.hitTest(xDip, yDip);
+    const bool rightSide = (prefs_->sidePosition() == design::SidebarPosition::Right);
+    const PopoverSide::Rect workArea = currentWorkAreaDip();
+
+    // 1. PinPreviewOverlay hover polling (square pins)
+    bool previewActiveTarget = false;
+    if (hit.kind == SidebarView::HitKind::PinSquare) {
+        for (const auto& ps : layout.pinSquares) {
+            if (ps.tab.tabId != hit.tabId) continue;
+            const auto* t = tabManager_->findTab(ps.tab.tabId);
+            const auto refusal = PinPreviewOverlay::refusal(
+                prefs_->pinPreviews(), t && t->isPinned(), t && t->id() == tabManager_->activeTabId(),
+                sidebarView_.isEditing(), leftButtonDown, windowActive_, !ps.rect.empty());
+            if (!refusal.has_value() && t) {
+                previewActiveTarget = true;
+                if (pinPreviewOverlay_.targetTabId() != t->id() ||
+                    (!pinPreviewOverlay_.isVisible() && !pinPreviewOverlay_.isPending())) {
+                    PinPreviewOverlay::CardModel model;
+                    model.tabId = t->id();
+                    model.title = t->label();
+                    model.url = TabChromeDraw::formatAtRestText(t->url());
+                    model.isPrivate = t->isPrivate();
+                    model.asleep = t->isAsleep();
+                    model.picture = t->cachedPreview();
+                    model.unreadGlance = PinPreviewOverlay::glanceUnread(t->title(), t->url(), t->isAsleep());
+                    pinPreviewOverlay_.beginHover(model, ps.rect, rightSide, workArea);
+                    if (!model.picture && !t->isAsleep() && t->isWeb()) {
+                        tabManager_->captureTabPreview(
+                            t->id(),
+                            [this, tid = t->id(), anchor = ps.rect, rightSide, workArea](
+                                std::shared_ptr<engine::KeptPicture> pic) {
+                                enqueueUiTask([this, tid, anchor, rightSide, workArea, pic = std::move(pic)]() {
+                                    if (!pic || !tabManager_) return;
+                                    if (pinPreviewOverlay_.targetTabId() != tid ||
+                                        (!pinPreviewOverlay_.isVisible() && !pinPreviewOverlay_.isPending())) {
+                                        return;
+                                    }
+                                    if (const auto* tt = tabManager_->findTab(tid)) {
+                                        PinPreviewOverlay::CardModel m;
+                                        m.tabId = tt->id();
+                                        m.title = tt->label();
+                                        m.url = TabChromeDraw::formatAtRestText(tt->url());
+                                        m.isPrivate = tt->isPrivate();
+                                        m.asleep = tt->isAsleep();
+                                        m.picture = pic;
+                                        m.unreadGlance =
+                                            PinPreviewOverlay::glanceUnread(tt->title(), tt->url(), tt->isAsleep());
+                                        pinPreviewOverlay_.beginHover(m, anchor, rightSide, workArea);
+                                        renderFrame();
+                                    }
+                                });
+                            },
+                            520);
+                    }
+                    ensureAnimTimer();
+                }
+            }
+            break;
+        }
+    }
+    if (!previewActiveTarget && (pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending())) {
+        if (leftButtonDown || !windowActive_) pinPreviewOverlay_.dismiss();
+        else {
+            pinPreviewOverlay_.endHover();
+            ensureAnimTimer();
+        }
+    }
+
+    // 2. FolderPeekOverlay hover polling (collapsed non-live pin folders)
+    ChromeBox activeHeadingRect;
+    for (const auto& fh : layout.folderHeadings) {
+        if (fh.entry.folder.id == folderPeekOverlay_.folderId()) {
+            activeHeadingRect = fh.rect;
+            break;
+        }
+    }
+    if (hit.kind == SidebarView::HitKind::PinFolderHeading) {
+        for (const auto& fh : layout.folderHeadings) {
+            if (fh.entry.folder.id != hit.itemId) continue;
+            const auto peekIds = tabChrome_->folderPeek(fh.entry.folder.id);
+            const auto refusal = FolderPeekOverlay::refusal(
+                prefs_->pinFolderPeek(), fh.entry.folder.collapsed && !fh.entry.isLive, sidebarView_.isEditing(),
+                peekIds.size(), !sidebarOpen_, leftButtonDown, windowActive_);
+            if (!refusal.has_value()) {
+                if (folderPeekOverlay_.folderId() != fh.entry.folder.id || !folderPeekOverlay_.isVisible()) {
+                    FolderPeekOverlay::PanelModel model;
+                    model.folderId = fh.entry.folder.id;
+                    model.folderName = fh.entry.folder.name;
+                    for (uint64_t tid : peekIds) {
+                        if (const auto* t = tabManager_->findTab(tid)) {
+                            FolderPeekOverlay::PeekRow row;
+                            row.tabId = t->id();
+                            row.label = t->label();
+                            row.url = t->internalPage() ? t->internalPage()->url : t->url();
+                            row.monogram = t->monogram();
+                            row.asleep = t->isAsleep();
+                            row.isPrivate = t->isPrivate();
+                            model.rows.push_back(std::move(row));
+                        }
+                    }
+                    folderPeekOverlay_.beginHover(std::move(model), fh.rect, rightSide, workArea);
+                    ensureAnimTimer();
+                } else {
+                    folderPeekOverlay_.watchPointer(xDip, yDip, fh.rect, leftButtonDown);
+                    ensureAnimTimer();
+                }
+                return;
+            }
+            break;
+        }
+    }
+    if (folderPeekOverlay_.isVisible() || !folderPeekOverlay_.folderId().empty()) {
+        folderPeekOverlay_.watchPointer(xDip, yDip, activeHeadingRect, leftButtonDown);
+        ensureAnimTimer();
+    }
+}
+
+std::vector<SidebarSpaceItem> MainWindow::currentSpaces() const {
+    return {
+        SidebarSpaceItem{activeSpaceId_, "Personal", L"●", 1, true},
+    };
+}
+
+void MainWindow::commitTabSwitcher() {
+    if (!tabChrome_ || !tabChrome_->switcher().isActive()) {
+        return;
+    }
+    const auto pickedChromeId = tabChrome_->switcher().finish();
+    tabSwitcherView_.resetCaches();
+    if (pickedChromeId.has_value() && tabManager_) {
+        if (const auto* tab = tabManager_->findTabByChromeId(*pickedChromeId)) {
+            tabManager_->selectTab(tab->id());
+        }
+    }
+    syncActiveTabMode();
+    renderFrame();
+}
+
+void MainWindow::cancelTabSwitcher() {
+    if (!tabChrome_ || !tabChrome_->switcher().isActive()) {
+        return;
+    }
+    tabChrome_->switcher().cancel();
+    tabSwitcherView_.resetCaches();
+    renderFrame();
+}
+
+bool MainWindow::handleTabSwitcherKey(UINT vk, bool isRepeat, bool ctrl, bool shift, bool alt) {
+    if (!tabChrome_ || !tabChrome_->switcher().isActive()) {
+        return false;
+    }
+    auto& sw = tabChrome_->switcher();
+    using Arrow = core::TabSwitcher::Arrow;
+    if (!alt) {
+        if (vk == VK_LEFT) {
+            sw.move(Arrow::Left);
+            sw.show();
+            ensureAnimTimer();
+            renderFrame();
+            return true;
+        }
+        if (vk == VK_RIGHT) {
+            sw.move(Arrow::Right);
+            sw.show();
+            ensureAnimTimer();
+            renderFrame();
+            return true;
+        }
+        if (vk == VK_UP) {
+            sw.move(Arrow::Up);
+            sw.show();
+            ensureAnimTimer();
+            renderFrame();
+            return true;
+        }
+        if (vk == VK_DOWN) {
+            sw.move(Arrow::Down);
+            sw.show();
+            ensureAnimTimer();
+            renderFrame();
+            return true;
+        }
+    }
+
+    if (prefs_ && prefs_->switcherKeys() && ctrl && !shift && !alt && !isRepeat && vk <= 0x7F) {
+        if (const auto action = core::TabSwitcher::keyActionForKey(static_cast<char>(vk), false)) {
+            if (const auto sel = sw.selectedId(); sel.has_value() && tabManager_) {
+                if (const auto* t = tabManager_->findTabByChromeId(*sel)) {
+                    const uint64_t tid = t->id();
+                    if (*action == core::TabSwitcher::KeyAction::Close) {
+                        tabChrome_->closeTab(tid);
+                        if (!tabManager_->findTabByChromeId(*sel)) {
+                            sw.remove(*sel);
+                        }
+                        if (sw.candidates().size() <= 1) {
+                            cancelTabSwitcher();
+                        }
+                    } else if (*action == core::TabSwitcher::KeyAction::Reload) {
+                        tabManager_->reload(tid);
+                    } else if (*action == core::TabSwitcher::KeyAction::Mute) {
+                        tabManager_->toggleMute(tid);
+                    }
+                    renderFrame();
+                    return true;
+                }
+            }
+        }
+    }
+
+    cancelTabSwitcher();
+    if (vk == VK_ESCAPE) {
+        return true;
+    }
+    return false;
+}
+
+bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+    if (ctrl != ctrlHeld_) {
+        ctrlHeld_ = ctrl;
+        if (prefs_ && prefs_->showsTabShortcuts()) {
+            renderFrame();
+        }
+    }
+
+    if (sidebarView_.isEditing() && !alt && sidebarView_.handleKeyDown(hwnd_, vk, ctrl, shift)) {
+        ensureAnimTimer();
+        renderFrame();
+        return true;
+    }
+    if (tabStripView_.isEditing() && !alt && tabStripView_.handleKeyDown(hwnd_, vk, ctrl, shift)) {
+        ensureAnimTimer();
+        renderFrame();
+        return true;
+    }
+
+    if (tabChrome_ && tabChrome_->switcher().isActive() && vk != VK_TAB && vk != VK_CONTROL && vk != VK_SHIFT) {
+        if (handleTabSwitcherKey(vk, isRepeat, ctrl, shift, alt)) {
+            return true;
+        }
+    }
 
     if (bookmarks_ && tabManager_ && !alt && homeView_.editor().open) {
         const auto* act = tabManager_->activeTab();
@@ -2247,8 +4160,25 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         return true;
     }
     if (ctrl && shift && vk == 'T') {
-        if (tabManager_) tabManager_->reopenClosedTab();
+        if (tabChrome_) {
+            tabChrome_->reopen();
+            syncActiveTabMode();
+            renderFrame();
+        } else if (tabManager_) {
+            tabManager_->reopenClosedTab();
+        }
         return true;
+    }
+    if (ctrl && !shift && !alt && vk == 'Z' && !isRepeat) {
+        if (tabChrome_ && tabChrome_->canUndo() && !homeView_.editor().open &&
+            !internalPageView_.isHuntFocused() && !omniOverlayActive &&
+            (!fromWebView || tabChrome_->canUndoMove())) {
+            if (tabChrome_->undo()) {
+                syncActiveTabMode();
+                renderFrame();
+                return true;
+            }
+        }
     }
     if (ctrl && !shift && vk == 'K') {
         if (omniboxCtrl_) {
@@ -2380,7 +4310,13 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         return true;
     }
     if (ctrl && !shift && vk == 'W') {
-        if (tabManager_) tabManager_->closeTab(tabManager_->activeTabId());
+        if (tabChrome_ && tabManager_) {
+            tabChrome_->closeTab(tabManager_->activeTabId());
+            syncActiveTabMode();
+            renderFrame();
+        } else if (tabManager_) {
+            tabManager_->closeTab(tabManager_->activeTabId());
+        }
         return true;
     }
     if ((ctrl && !shift && vk == 'R') || vk == VK_F5) {
@@ -2411,11 +4347,42 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat) {
         if (tabManager_) tabManager_->resetZoom(tabManager_->activeTabId());
         return true;
     }
-    if (ctrl && vk == VK_TAB) {
+    if (ctrl && !alt && vk == VK_TAB) {
+        if (isRepeat && (!tabChrome_ || !tabChrome_->switcher().isActive())) {
+            return true;
+        }
+        const bool modalBlocked = homeView_.editor().open || omniOverlayActive || internalPageView_.isClearingModalOpen();
+        if (tabChrome_ && tabManager_ && !modalBlocked) {
+            std::vector<std::string> rowIds;
+            const auto refs = tabChrome_->chromeRefs();
+            rowIds.reserve(refs.size());
+            for (const auto& r : refs) {
+                rowIds.push_back(r.id);
+            }
+            std::optional<std::string> curChromeId;
+            if (const auto* act = tabManager_->activeTab()) {
+                curChromeId = act->chromeId();
+            }
+            const bool behindFirst = prefs_ ? prefs_->switcherBehindFirst() : false;
+            tabChrome_->switcher().step(rowIds, curChromeId, shift, behindFirst);
+            if (!tabChrome_->switcher().isActive()) {
+                tabManager_->selectRelative(shift ? -1 : 1);
+            } else {
+                ensureAnimTimer();
+            }
+            renderFrame();
+            return true;
+        }
         if (tabManager_) tabManager_->selectRelative(shift ? -1 : 1);
         return true;
     }
     if (ctrl && !shift && !alt && vk >= '1' && vk <= '9') {
+        if (tabChrome_) {
+            tabChrome_->selectShortcutIndex(static_cast<size_t>(vk - '1'));
+            syncActiveTabMode();
+            renderFrame();
+            return true;
+        }
         if (tabManager_) {
             const size_t idx = (vk == '9')
                                    ? (tabManager_->tabs().empty() ? 0 : tabManager_->tabs().size() - 1)
@@ -2509,7 +4476,18 @@ float MainWindow::effectiveStripHeight() const noexcept {
         return design::Metrics::stripCompact; // 36px clean top frame strip for caption buttons & address bar
     }
     const bool compact = prefs_ ? prefs_->compactStrip() : false;
-    return design::Metrics::stripFor(compact, false);
+    const bool addrShown = prefs_ ? prefs_->addressLine() : true;
+    return design::Metrics::topStripHeightFor(compact, addrShown);
+}
+
+float MainWindow::effectiveCaptionHeight() const noexcept {
+    if (effectiveSidebarMode()) {
+        return design::Metrics::stripCompact;
+    }
+    const bool compact = prefs_ ? prefs_->compactStrip() : false;
+    const bool addrShown = prefs_ ? prefs_->addressLine() : true;
+    return (!compact && addrShown) ? design::Metrics::tabRowHeight
+                                   : design::Metrics::topStripHeightFor(compact, addrShown);
 }
 
 motion::MotionPolicy MainWindow::currentMotionPolicy() const noexcept {

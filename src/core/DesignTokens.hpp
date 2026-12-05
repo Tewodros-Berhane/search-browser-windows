@@ -89,8 +89,14 @@ struct Greys {
 namespace Metrics {
 inline constexpr float stripNormal = 52.0f;
 inline constexpr float stripCompact = 36.0f;
+inline constexpr float tabRowHeight = 36.0f;
+inline constexpr float navToolbarHeight = 38.0f;
+inline constexpr float stripTwoRow = tabRowHeight + navToolbarHeight; // 74.0f
 inline constexpr float stripFor(bool compactStrip, bool sidebar) noexcept {
     return (compactStrip && !sidebar) ? stripCompact : stripNormal;
+}
+inline constexpr float topStripHeightFor(bool compactStrip, bool addressLine) noexcept {
+    return compactStrip ? stripCompact : (addressLine ? stripTwoRow : stripNormal);
 }
 inline constexpr float cardGap = 8.0f;
 inline constexpr float cardRadius = 10.0f;

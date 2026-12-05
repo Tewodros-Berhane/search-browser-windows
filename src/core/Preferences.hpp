@@ -614,7 +614,7 @@ private:
     bool narrowed_ = false;
     bool showsPlayer_ = true;
     double sidePanelWidth_ = design::Metrics::sidePanelDefault;
-    bool navigationLeft_ = false;
+    bool navigationLeft_ = true;
     bool compactStrip_ = false;
     design::Glyph glyph_ = design::Glyph::Icons;
     bool sleepsTabs_ = true;
@@ -648,7 +648,7 @@ private:
     bool showsLoadingLine_ = false;
     bool splitControls_ = false;
 
-    bool addressLine_ = false;
+    bool addressLine_ = true;
     design::AddressWidth addressWidth_ = design::AddressWidth::Small;
     design::AddressPlace addressPlace_ = design::AddressPlace::Side;
     models::Engine engine_ = models::Engine::Google;

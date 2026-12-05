@@ -191,7 +191,7 @@ Preferences::Preferences(PrefsStore& store, std::filesystem::path folder)
     showsPlayer_ = Retired::on("sidebar.player", store_);
     sidePanelWidth_ = clampedDouble(store_, "sidepanel.width", design::Metrics::sidePanelMin, design::Metrics::sidePanelMax)
                           .value_or(design::Metrics::sidePanelDefault);
-    navigationLeft_ = store_.boolOr("toolbar.left", false);
+    navigationLeft_ = store_.boolOr("toolbar.left", true);
     compactStrip_ = store_.boolOr("tabs.compact", false);
     glyph_ = readEnum<design::Glyph>(store_, "glyph", design::glyphFromString).value_or(design::Glyph::Icons);
     sleepsTabs_ = store_.boolOr("tabs.sleep", true);
@@ -228,7 +228,7 @@ Preferences::Preferences(PrefsStore& store, std::filesystem::path folder)
     splitControls_ = store_.boolOr("split.controls", false);
 
     // 4. Omnibox & Search
-    addressLine_ = store_.boolOr("address.shown", false);
+    addressLine_ = store_.boolOr("address.shown", true);
     addressWidth_ = readEnum<design::AddressWidth>(store_, "address.width", design::addressWidthFromString)
                         .value_or(design::AddressWidth::Small);
     addressPlace_ = readEnum<design::AddressPlace>(store_, "address.place", design::addressPlaceFromString)
@@ -442,7 +442,7 @@ bool Preferences::reread() {
     changed |= take(homeTheme_, "home.theme", themeRead, std::string("off"));
     changed |= assign(homeThemeImage_, store_.getString("home.theme.image"));
     changed |= take(homeTuning_, "home.tuning", store_.getString("home.tuning"), std::string(""));
-    changed |= assign(navigationLeft_, store_.boolOr("toolbar.left", false));
+    changed |= assign(navigationLeft_, store_.boolOr("toolbar.left", true));
     changed |= assign(compactStrip_, store_.boolOr("tabs.compact", false));
     const auto manner = store_.getString("manner");
     const bool sbFallback = manner.has_value() ? (*manner == "side") : SidebarDefault::fresh(Store::testing());
@@ -467,7 +467,7 @@ bool Preferences::reread() {
                     static_cast<double>(design::Metrics::sidePanelDefault));
     changed |= take(cards_, "layout.cards", store_.getBool("layout.cards"), true);
     changed |= assign(cardsInFullScreen_, store_.boolOr("layout.cardsFullScreen", false));
-    changed |= assign(addressLine_, store_.boolOr("address.shown", false));
+    changed |= assign(addressLine_, store_.boolOr("address.shown", true));
     changed |= assign(scrollbarsFade_, store_.boolOr("scrollbars.fade", false));
     changed |= take(addressWidth_, "address.width",
                     readEnum<design::AddressWidth>(store_, "address.width", design::addressWidthFromString),

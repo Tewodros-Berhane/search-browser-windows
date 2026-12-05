@@ -26,6 +26,7 @@ enum class ChromeMenuAction {
     PasteAndGo,
     ToggleFold,
     ToggleSidebarMode,
+    ToggleAddressLine,
     ToggleBookmarksBar,
     ToggleShowPlayer,
     TogglePinPreviews,

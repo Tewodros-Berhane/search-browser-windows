@@ -131,6 +131,8 @@ std::vector<ChromeMenuEntry> TabChromeMenus::buildColumnMenu(const core::Prefere
     items.push_back(ChromeMenuEntry{ChromeMenuAction::ToggleFold, foldTitle(prefs, folded)});
     items.push_back(ChromeMenuEntry{ChromeMenuAction::ToggleSidebarMode, "Show Tabs in Sidebar", {}, 0, 0, true,
                                     prefs.sidebar()});
+    items.push_back(ChromeMenuEntry{ChromeMenuAction::ToggleAddressLine, "Always Show Address Bar", {}, 0, 0, true,
+                                    prefs.addressLine()});
     items.push_back(ChromeMenuEntry{ChromeMenuAction::ToggleBookmarksBar, "Show Bookmarks Bar", {}, 0, 0, true,
                                     prefs.bookmarksBar()});
     items.push_back(ChromeMenuEntry{ChromeMenuAction::ToggleShowPlayer, "Show Sidebar Player", {}, 0, 0, true,

@@ -42,7 +42,7 @@ SidebarTabItem SidebarView::buildTabItem(const engine::Tab& t,
     SidebarTabItem item;
     item.tabId = t.id();
     item.chromeId = t.chromeId();
-    item.url = t.url();
+    item.url = (t.url().empty() && t.internalPage()) ? t.internalPage()->url : t.url();
     item.pinHomeUrl = t.pinHomeUrl().value_or("");
     item.title = t.title();
     item.label = t.label();
@@ -175,7 +175,8 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
     Layout out;
     out.isDark = snap.isDark;
     const bool showCardFrame = snap.fullScreen ? prefs.cardsInFullScreen() : prefs.cards();
-    out.isFrameSurface = !prefs.glass() && showCardFrame;
+    const bool isGlassy = !snap.fullScreen && prefs.glass();
+    out.isFrameSurface = !isGlassy && showCardFrame;
 
     const float colW = liveColumnWidthDip(prefs);
     const bool visible = fold_.sidebarVisible();
@@ -212,7 +213,11 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
     const design::SidebarPosition sidePos = prefs.sidePosition();
     const bool rightSide = (sidePos == design::SidebarPosition::Right);
 
-    // 1. Fold door & Helm / Top Foot doors
+    // 1. Brand Logo, Fold door & Helm / Top Foot doors
+    if (!sh.logoFrame.empty()) {
+        out.logoRect = sh.logoFrame;
+        pushHit(HitKind::LogoHome, out.logoRect);
+    }
     if (sh.foldButtonShown && !sh.foldButtonFrame.empty()) {
         pushHit(HitKind::FoldDoor, sh.foldButtonFrame);
     }
@@ -240,8 +245,14 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
         }
     }
 
-    // 2. Inline Sidebar AddressLine
-    float bodyStartY = sh.sidebarHeaderFrame.bottom + 6.0f;
+    // 2. Inline Sidebar AddressLine (starts flush with the `36` DIP top card edge in left sidebar mode)
+    const bool collidesWithCaption = (!snap.fullScreen && rightSide && colRight > sh.captionExclusion.left);
+    const bool headerHasVisibleControls =
+        sh.foldButtonShown || sh.doorsUp || (!iconMode && !prefs.toolbar() && !sh.helmFrame.empty());
+    float bodyStartY = (!snap.fullScreen && !collidesWithCaption)
+                           ? design::Metrics::stripCompact
+                           : (headerHasVisibleControls ? (sh.sidebarHeaderFrame.bottom + 6.0f)
+                                                       : sh.sidebarHeaderFrame.top);
     if (!iconMode && prefs.addressLine() && !prefs.toolbar()) {
         out.addressBarRect = ChromeBox{colLeft + 10.0f, bodyStartY, std::max(colLeft + 10.0f, colRight - 10.0f),
                                        bodyStartY + rowH};
@@ -304,18 +315,96 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
             if (!tile.speakerRect.empty()) {
                 pushHit(HitKind::IconTileSpeaker, tile.speakerRect, tile.tab.tabId, tile.tab.chromeId, i);
             }
-            out.rows.push_back(std::move(tile));
+            out.iconPinTiles.push_back(std::move(tile));
             yCursor += design::Metrics::iconTile + design::Metrics::sideGap;
         }
         yCursor += 4.0f;
     }
 
+    struct FootSpec {
+        HitKind kind = HitKind::None;
+        std::string id;
+        std::wstring glyph;
+        std::optional<design::RGBA> tint;
+        bool active = false;
+        bool dimmed = false;
+    };
+    std::vector<FootSpec> footSpecs;
+    if (!sh.sideFootFrame.empty()) {
+        if (prefs.showsProfileDoor(snap.hasSeveralProfiles)) {
+            footSpecs.push_back(FootSpec{HitKind::FootProfile, "profile", L"👤", std::nullopt, false, false});
+        }
+        if (prefs.usesSpaces()) {
+            std::wstring dotGlyph = L"●";
+            std::optional<design::RGBA> dotTint;
+            for (const auto& sp : snap.spaces) {
+                if (sp.active) {
+                    dotGlyph = sp.glyph;
+                    if (sp.colourIndex.has_value()) {
+                        dotTint = TabChromeDraw::spaceAccentColor(*sp.colourIndex, snap.isDark);
+                    }
+                    break;
+                }
+            }
+            footSpecs.push_back(FootSpec{HitKind::FootSpaceDot, "space-dot", dotGlyph, dotTint, true, false});
+        }
+        if (prefs.footPuzzle() && sh.footExtensionSlots >= 0) {
+            footSpecs.push_back(FootSpec{HitKind::FootExtensions, "extensions", L"🧩", std::nullopt, false, false});
+        }
+        if (!prefs.hidesBookmarksDoor()) {
+            footSpecs.push_back(
+                FootSpec{HitKind::FootBookmarks, "bookmarks", L"🔖", std::nullopt, snap.hasBookmarksBelow, false});
+        }
+        if (prefs.showsSpaceButtons()) {
+            for (const auto& sp : snap.spaces) {
+                std::optional<design::RGBA> tint;
+                if (sp.colourIndex.has_value()) {
+                    tint = TabChromeDraw::spaceAccentColor(*sp.colourIndex, snap.isDark);
+                }
+                footSpecs.push_back(FootSpec{HitKind::FootSpaceButton, sp.id, sp.glyph, tint, sp.active, !sp.active});
+            }
+        }
+        if (snap.showFetchDoor) {
+            footSpecs.push_back(FootSpec{HitKind::FootDownloads, "downloads", L"⬇", std::nullopt, snap.fetchActive, false});
+        }
+    }
+
+    if (iconMode && !sh.doorsUp && !footSpecs.empty()) {
+        const float doorSz = 26.0f;
+        const float stackH = static_cast<float>(footSpecs.size()) * doorSz +
+                             static_cast<float>(footSpecs.size() - 1) * 2.0f;
+        const float footBottom = std::max(bodyStartY + stackH, clientHeightDip - 8.0f);
+        const float footTop = std::max(sh.sidebarHeaderFrame.bottom + 4.0f, footBottom - stackH);
+        out.shell.sideFootFrame =
+            ChromeBox{colLeft + 10.0f, footTop, std::max(colLeft + 10.0f, colRight - 10.0f), footBottom};
+    }
+
     // 4. Scrollable Rows Region (Folders -> Listed Pins -> KeepLine -> TabGroups + Loose Rows)
-    const ChromeBox rowsViewport{colLeft + 6.0f, yCursor, std::max(colLeft + 6.0f, colRight - 6.0f),
-                                 std::max(yCursor, sh.playerFrame.top - 4.0f)};
+    float playerBandTop = out.shell.playerFrame.top - 4.0f;
+    if (snap.playerHeightDip >= 0.0f || iconMode) {
+        const float bodyBottom =
+            sh.doorsUp ? (clientHeightDip - 8.0f) : (out.shell.sideFootFrame.top - 6.0f);
+        const float effPlayerH = (!iconMode && snap.playerHeightDip >= 0.0f) ? snap.playerHeightDip : 0.0f;
+        playerBandTop = (effPlayerH > 0.0f) ? (bodyBottom - effPlayerH - 4.0f) : bodyBottom;
+        out.shell.playerFrame = ChromeBox{colLeft + 8.0f, std::max(yCursor, bodyBottom - effPlayerH),
+                                          std::max(colLeft + 8.0f, colRight - 8.0f), bodyBottom};
+    }
+    const float vpInset = iconMode ? 2.0f : 6.0f;
+    const ChromeBox rowsViewport{colLeft + vpInset, yCursor, std::max(colLeft + vpInset, colRight - vpInset),
+                                 std::max(yCursor, playerBandTop)};
     out.dropZoneRect = rowsViewport;
-    const float rowLeft = iconMode ? (colLeft + 10.0f) : (rowsViewport.left + 4.0f);
-    const float rowRight = iconMode ? (colLeft + 10.0f + design::Metrics::iconTile) : (rowsViewport.right - 4.0f);
+    auto pushViewportHit = [&](HitKind kind, const ChromeBox& r, uint64_t tabId = 0, std::string_view itemId = {}) {
+        if (r.empty() || rowsViewport.empty()) {
+            return;
+        }
+        const ChromeBox clipped{std::max(r.left, rowsViewport.left), std::max(r.top, rowsViewport.top),
+                                std::min(r.right, rowsViewport.right), std::min(r.bottom, rowsViewport.bottom)};
+        if (!clipped.empty()) {
+            pushHit(kind, clipped, tabId, itemId);
+        }
+    };
+    const float rowLeft = iconMode ? (colLeft + 10.0f) : (colLeft + 10.0f);
+    const float rowRight = iconMode ? (colLeft + 10.0f + design::Metrics::iconTile) : (colRight - 10.0f);
     const float scrollOffset = scrollY_;
     out.scrollOffset = scrollOffset;
 
@@ -346,12 +435,12 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
                     rr.speakerRect = ChromeBox{rr.rect.right - 10.0f, rr.rect.bottom - 10.0f,
                                                rr.rect.right + 3.0f, rr.rect.bottom + 3.0f};
                 }
-                pushHit(HitKind::IconTile, rr.rect, t.tabId, t.chromeId);
+                pushViewportHit(HitKind::IconTile, rr.rect, t.tabId, t.chromeId);
                 if (!rr.closeRect.empty()) {
-                    pushHit(HitKind::IconTileClose, rr.closeRect, t.tabId, t.chromeId);
+                    pushViewportHit(HitKind::IconTileClose, rr.closeRect, t.tabId, t.chromeId);
                 }
                 if (!rr.speakerRect.empty()) {
-                    pushHit(HitKind::IconTileSpeaker, rr.speakerRect, t.tabId, t.chromeId);
+                    pushViewportHit(HitKind::IconTileSpeaker, rr.speakerRect, t.tabId, t.chromeId);
                 }
             } else {
                 const float iconSz = prefs.roomyTabs() ? 17.0f : 15.0f;
@@ -382,15 +471,15 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
                 rr.textRect = ChromeBox{rr.iconRect.right + 8.0f, rr.rect.top,
                                         std::max(rr.iconRect.right + 8.0f, rightLimit), rr.rect.bottom};
 
-                pushHit(rowHitKind, rr.rect, t.tabId, t.chromeId);
+                pushViewportHit(rowHitKind, rr.rect, t.tabId, t.chromeId);
                 if (!rr.returnHomeRect.empty()) {
-                    pushHit(HitKind::PinReturnHome, rr.returnHomeRect, t.tabId, t.chromeId);
+                    pushViewportHit(HitKind::PinReturnHome, rr.returnHomeRect, t.tabId, t.chromeId);
                 }
                 if (!rr.speakerRect.empty()) {
-                    pushHit(HitKind::RowSpeakerButton, rr.speakerRect, t.tabId, t.chromeId);
+                    pushViewportHit(HitKind::RowSpeakerButton, rr.speakerRect, t.tabId, t.chromeId);
                 }
                 if (!rr.closeRect.empty()) {
-                    pushHit(HitKind::RowCloseButton, rr.closeRect, t.tabId, t.chromeId);
+                    pushViewportHit(HitKind::RowCloseButton, rr.closeRect, t.tabId, t.chromeId);
                 }
             }
             if (t.active) {
@@ -423,7 +512,7 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
                         rf.hovered =
                             (hoveredTarget_.kind == HitKind::PinFolderHeading && hoveredTarget_.itemId == f.folder.id);
                         rf.editing = (editKind_ == EditKind::FolderName && editStringId_ == f.folder.id);
-                        pushHit(HitKind::PinFolderHeading, rf.rect, 0, f.folder.id);
+                        pushViewportHit(HitKind::PinFolderHeading, rf.rect, 0, f.folder.id);
                         out.folderHeadings.push_back(std::move(rf));
                     }
                     contentY += fh + design::Metrics::sideGap;
@@ -446,7 +535,7 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
                                     rfr.rect = fRect;
                                     rfr.hovered = (hoveredTarget_.kind == HitKind::FeedItem &&
                                                    hoveredTarget_.itemId == fi.item.link);
-                                    pushHit(HitKind::FeedItem, fRect, 0, fi.item.link);
+                                    pushViewportHit(HitKind::FeedItem, fRect, 0, fi.item.link);
                                     out.feedRows.push_back(std::move(rfr));
                                 }
                                 contentY += itemH + design::Metrics::sideGap;
@@ -495,7 +584,7 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
              lastHoverX_ >= rowLeft && lastHoverX_ <= rowRight);
         out.keepLine = TabGroupView::computeKeepLine(rowLeft, rowRight, ky, keepHover, !snap.looseAndGroupedTabs.empty());
         if (!out.keepLine.clearButtonRect.empty()) {
-            pushHit(HitKind::KeepLineClear, out.keepLine.clearButtonRect);
+            pushViewportHit(HitKind::KeepLineClear, out.keepLine.clearButtonRect);
         }
         contentY += design::Metrics::keepLineHeight + design::Metrics::sideGap;
     }
@@ -558,8 +647,10 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
                                      rowRight, rowsViewport.top + groupBaseY + gMaxY - scrollOffset};
             if (bandRect.bottom >= rowsViewport.top - 40.0f && bandRect.top <= rowsViewport.bottom + 40.0f) {
                 if (iconMode) {
-                    const ChromeBox bracket{rowLeft - TabGroupView::iconBracketOffset, bandRect.top + 2.0f,
-                                            rowLeft - TabGroupView::iconBracketOffset + TabGroupView::iconBracketWidth,
+                    const float bracketX =
+                        rightSide ? (colLeft + 7.0f) : (rowLeft - TabGroupView::iconBracketOffset);
+                    const ChromeBox bracket{bracketX, bandRect.top + 2.0f,
+                                            bracketX + TabGroupView::iconBracketWidth,
                                             bandRect.bottom - 2.0f};
                     out.iconGroupBrackets.push_back(bracket);
                     out.iconGroupBracketsCollapsed.push_back(g.collapsed);
@@ -585,7 +676,7 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
                     TabGroupView::computeVerticalHeading(rowLeft, rowRight, rowsViewport.top + absY - scrollOffset, iconMode);
                 gvi.isHovered = (hoveredTarget_.kind == HitKind::GroupHeading && hoveredTarget_.itemId == g.id);
                 gvi.editingName = (editKind_ == EditKind::GroupName && editStringId_ == g.id);
-                pushHit(HitKind::GroupHeading, gvi.headingRect, 0, g.id);
+                pushViewportHit(HitKind::GroupHeading, gvi.headingRect, 0, g.id);
                 out.groupHeadings.push_back(std::move(gvi));
                 break;
             }
@@ -610,76 +701,39 @@ const SidebarView::Layout& SidebarView::computeLayout(float clientWidthDip,
     }
 
     // 5. SideFoot (`ProfileBadge`, `SpaceDot`, `SpaceButtons`, `BookmarkDoor`, `ExtensionSlot`, `FetchDoor`)
-    if (!sh.sideFootFrame.empty()) {
-        auto addDoor = [&](HitKind kind, std::string id, std::wstring glyph, std::optional<design::RGBA> tint,
-                           bool active, bool dimmed, const ChromeBox& box) {
-            RenderedFootButton fb;
-            fb.kind = kind;
-            fb.id = std::move(id);
-            fb.glyph = std::move(glyph);
-            fb.tint = tint;
-            fb.rect = box;
-            fb.active = active;
-            fb.dimmed = dimmed;
-            fb.hovered = (hoveredTarget_.kind == kind && hoveredTarget_.itemId == fb.id);
-            pushHit(kind, box, 0, fb.id);
-            out.footButtons.push_back(std::move(fb));
-        };
-
+    if (!out.shell.sideFootFrame.empty() && !footSpecs.empty()) {
         const bool vertical = iconMode;
-        float fx = sh.sideFootFrame.left;
-        float fy = sh.sideFootFrame.top;
+        const ChromeBox& sf = out.shell.sideFootFrame;
+        float fx = sf.left;
+        float fy = sf.top;
         const float doorSz = 26.0f;
 
-        auto nextDoorBox = [&]() {
-            ChromeBox b;
+        for (const auto& sp : footSpecs) {
+            ChromeBox box;
             if (vertical) {
-                b = ChromeBox{sh.sideFootFrame.midX() - doorSz * 0.5f, fy,
-                              sh.sideFootFrame.midX() + doorSz * 0.5f, fy + doorSz};
-                fy += doorSz + 2.0f;
-            } else {
-                b = ChromeBox{fx, sh.sideFootFrame.midY() - doorSz * 0.5f, fx + doorSz,
-                              sh.sideFootFrame.midY() + doorSz * 0.5f};
-                fx += doorSz + 2.0f;
-            }
-            return b;
-        };
-
-        if (prefs.showsProfileDoor(snap.hasSeveralProfiles)) {
-            addDoor(HitKind::FootProfile, "profile", L"👤", std::nullopt, false, false, nextDoorBox());
-        }
-        if (prefs.usesSpaces()) {
-            std::wstring dotGlyph = L"●";
-            std::optional<design::RGBA> dotTint;
-            for (const auto& sp : snap.spaces) {
-                if (sp.active) {
-                    dotGlyph = sp.glyph;
-                    if (sp.colourIndex.has_value()) {
-                        dotTint = TabChromeDraw::spaceAccentColor(*sp.colourIndex, snap.isDark);
-                    }
+                if (fy + doorSz > sf.bottom + 0.5f) {
                     break;
                 }
-            }
-            addDoor(HitKind::FootSpaceDot, "space-dot", dotGlyph, dotTint, true, false, nextDoorBox());
-        }
-        if (prefs.footPuzzle() && sh.footExtensionSlots >= 0) {
-            addDoor(HitKind::FootExtensions, "extensions", L"🧩", std::nullopt, false, false, nextDoorBox());
-        }
-        if (!prefs.hidesBookmarksDoor()) {
-            addDoor(HitKind::FootBookmarks, "bookmarks", L"🔖", std::nullopt, snap.hasBookmarksBelow, false,
-                    nextDoorBox());
-        }
-        if (prefs.showsSpaceButtons()) {
-            for (const auto& sp : snap.spaces) {
-                std::optional<design::RGBA> tint;
-                if (sp.colourIndex.has_value()) {
-                    tint = TabChromeDraw::spaceAccentColor(*sp.colourIndex, snap.isDark);
+                box = ChromeBox{sf.midX() - doorSz * 0.5f, fy, sf.midX() + doorSz * 0.5f, fy + doorSz};
+                fy += doorSz + 2.0f;
+            } else {
+                if (fx + doorSz > sf.right + 0.5f) {
+                    break;
                 }
-                addDoor(HitKind::FootSpaceButton, sp.id, sp.glyph, tint, sp.active, !sp.active, nextDoorBox());
+                box = ChromeBox{fx, sf.midY() - doorSz * 0.5f, fx + doorSz, sf.midY() + doorSz * 0.5f};
+                fx += doorSz + 2.0f;
             }
-        }
-        if (snap.showFetchDoor) {
-            addDoor(HitKind::FootDownloads, "downloads", L"⬇", std::nullopt, snap.fetchActive, false, nextDoorBox());
+            RenderedFootButton fb;
+            fb.kind = sp.kind;
+            fb.id = sp.id;
+            fb.glyph = sp.glyph;
+            fb.tint = sp.tint;
+            fb.rect = box;
+            fb.active = sp.active;
+            fb.dimmed = sp.dimmed;
+            fb.hovered = (hoveredTarget_.kind == fb.kind && hoveredTarget_.itemId == fb.id);
+            pushHit(fb.kind, box, 0, fb.id);
+            out.footButtons.push_back(std::move(fb));
         }
     }
 
@@ -728,20 +782,25 @@ void SidebarView::render(ID2D1DeviceContext* ctx,
     const float strokePx = 1.0f / std::max(1.0f, dpiScale);
 
     // 1. Sidebar Surface + Inner Hairline
+    const bool showCardFrame = snap.fullScreen ? prefs.cardsInFullScreen() : prefs.cards();
+    const bool isGlassy = !snap.fullScreen && prefs.glass();
     const ChromeBox colSnapped = TabChromeDraw::snapBox(layout.shell.sidebarFrame, dpiScale);
-    if (!prefs.glass()) {
+    if (!isGlassy) {
         const design::RGBA bg =
             layout.isFrameSurface ? design::Palette::frame.resolve(isDark) : design::Palette::ground.resolve(isDark);
         brush->SetColor(TabChromeDraw::toColor(bg));
         ctx->FillRectangle(TabChromeDraw::toD2D(colSnapped), brush.Get());
     }
-    if (!layout.isFrameSurface) {
+    if (!showCardFrame) {
         const float lineX = layout.shell.rightSide ? colSnapped.left : (colSnapped.right - strokePx);
         brush->SetColor(TabChromeDraw::toColor(design::Palette::hairline.resolve(isDark)));
         ctx->FillRectangle(D2D1::RectF(lineX, colSnapped.top, lineX + strokePx, colSnapped.bottom), brush.Get());
     }
 
-    // 2. Top Controls: FoldDoor + Helm + AddressLine
+    // 2. Top Controls: Brand Logo + FoldDoor + Helm + AddressLine
+    if (!layout.logoRect.empty()) {
+        TabChromeDraw::drawLogomark(ctx, brush.Get(), layout.logoRect, hoveredTarget_.kind == HitKind::LogoHome, isDark);
+    }
     if (layout.shell.foldButtonShown && !layout.shell.foldButtonFrame.empty()) {
         TabChromeDraw::drawSymbolDoor(ctx, dwrite, brush.Get(), layout.shell.foldButtonFrame, L"◧",
                                       fold_.state().peeking, hoveredTarget_.kind == HitKind::FoldDoor, false,
@@ -779,6 +838,15 @@ void SidebarView::render(ID2D1DeviceContext* ctx,
         }
         if (!hasUrl) {
             for (const auto& t : snap.squarePins) {
+                if (t.active && !t.url.empty()) {
+                    shownText = TabChromeDraw::formatAtRestText(t.url);
+                    hasUrl = true;
+                    break;
+                }
+            }
+        }
+        if (!hasUrl) {
+            for (const auto& t : snap.listedPins) {
                 if (t.active && !t.url.empty()) {
                     shownText = TabChromeDraw::formatAtRestText(t.url);
                     hasUrl = true;
@@ -855,6 +923,45 @@ void SidebarView::render(ID2D1DeviceContext* ctx,
         }
         if (!ps.speakerRect.empty()) {
             TabChromeDraw::drawCornerSpeaker(ctx, brush.Get(), ps.speakerRect, ps.tab.muted, isDark, ps.hoveredSpeaker);
+        }
+    }
+    for (const auto& tile : layout.iconPinTiles) {
+        const auto app = TabHighlightAppearance::resolve(prefs.liquidTabs(), isDark, layout.isFrameSurface,
+                                                         tile.tab.selected, tile.hovered, tile.tab.active, false, policy);
+        const float r = 9.0f;
+        if (tile.tab.active || tile.tab.selected || tile.hovered) {
+            brush->SetColor(TabChromeDraw::toColor(app.fill));
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(tile.rect), r, r), brush.Get());
+        } else {
+            brush->SetColor(TabChromeDraw::toColor(greys.tile.resolve(isDark)));
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(tile.rect), r, r), brush.Get());
+        }
+        if (app.borderWidthDip > 0.0f) {
+            brush->SetColor(TabChromeDraw::toColor(app.border));
+            ctx->DrawRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(tile.rect), r, r), brush.Get(),
+                                      app.borderWidthDip);
+        }
+        if (tile.tab.shortcutNumber.has_value()) {
+            TabChromeDraw::drawSingleLineText(
+                ctx, dwrite, brush.Get(), std::to_wstring(*tile.tab.shortcutNumber), tile.rect, 11.0f, true,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                TabChromeDraw::toColor(design::Palette::ink.resolve(isDark).withAlpha(0.65f)), false);
+        } else if (tile.tab.loading) {
+            TabChromeDraw::drawLoadingRing(ctx, brush.Get(), tile.iconRect, spinPhaseRad_,
+                                           design::Palette::muted.resolve(isDark));
+        } else {
+            const float icAlpha = (tile.tab.active || tile.hovered) ? 1.0f : 0.85f;
+            TabChromeDraw::drawFaviconOrMonogram(ctx, dwrite, brush.Get(), bitmapCache_, favicons, tile.iconRect,
+                                                 tile.tab.url, tile.tab.monogram, icAlpha, isDark,
+                                                 tile.tab.isPrivate, tile.tab.asleep);
+        }
+        if (tile.tab.peeked) {
+            TabChromeDraw::drawPeekBadge(ctx, brush.Get(), tile.rect, 12.0f, isDark);
+        }
+        if (!tile.speakerRect.empty()) {
+            TabChromeDraw::drawCornerSpeaker(ctx, brush.Get(), tile.speakerRect, tile.tab.muted, isDark,
+                                             hoveredTarget_.kind == HitKind::IconTileSpeaker &&
+                                                 hoveredTarget_.tabId == tile.tab.tabId);
         }
     }
 
@@ -1259,6 +1366,7 @@ bool SidebarView::onMouseMove(float xDip, float yDip, const core::Preferences& p
 
     if (leftMouseDown && isInteractiveTabHit(pressedTarget_.kind) && !draggingTab_) {
         if (std::hypot(xDip - dragStartX_, yDip - dragStartY_) >= dragThresholdDip) {
+            if (isEditing()) cancelEdit();
             draggingTab_ = true;
             draggedTabId_ = pressedTarget_.tabId;
         }
@@ -1368,6 +1476,11 @@ bool SidebarView::onLeftDown(float xDip, float yDip, bool doubleClick, bool shif
                 wasAlreadyActive = true;
             }
         }
+        for (const auto& ip : lastLayout_.iconPinTiles) {
+            if (ip.tab.tabId == hit.tabId && ip.tab.active) {
+                wasAlreadyActive = true;
+            }
+        }
         for (const auto& rr : lastLayout_.rows) {
             if (rr.tab.tabId == hit.tabId && rr.tab.active) {
                 wasAlreadyActive = true;
@@ -1401,18 +1514,14 @@ bool SidebarView::onLeftDown(float xDip, float yDip, bool doubleClick, bool shif
             if (callbacks_.onSelectTab) {
                 callbacks_.onSelectTab(hit.tabId);
             }
-        } else if (hit.kind == HitKind::LooseRow || hit.kind == HitKind::ListedPinRow) {
-            for (const auto& rr : lastLayout_.rows) {
-                if (rr.tab.tabId == hit.tabId) {
-                    beginRenameTab(hit.tabId, rr.tab.url.empty() ? rr.tab.label : rr.tab.url);
-                    break;
-                }
-            }
         }
         return true;
     }
 
     switch (hit.kind) {
+    case HitKind::LogoHome:
+        if (callbacks_.onLogoHome) callbacks_.onLogoHome();
+        return true;
     case HitKind::FoldDoor:
         if (callbacks_.onToggleFold) callbacks_.onToggleFold();
         return true;

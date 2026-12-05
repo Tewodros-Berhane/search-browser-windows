@@ -109,6 +109,7 @@ struct SidebarSnapshot {
     std::vector<models::TabGroup> tabGroups;
     std::vector<SidebarTabItem> looseAndGroupedTabs;
     size_t ghostCount = 0;
+    float playerHeightDip = -1.0f; // `< 0` keeps shell reserve; `>= 0` sets dynamic player height.
 };
 
 /// Non-owning Direct2D/DirectWrite renderer and interactive state controller for Vertical Sidebar & Icons-Only Strip.
@@ -120,6 +121,7 @@ public:
 
     enum class HitKind {
         None,
+        LogoHome,
         FoldDoor,
         HelmBack,
         HelmForward,
@@ -223,6 +225,7 @@ public:
         std::optional<ChromeBox> edgeGripRect;
         bool edgeGripLit = false;
 
+        ChromeBox logoRect;
         ChromeBox helmBackRect;
         ChromeBox helmForwardRect;
         ChromeBox helmReloadRect;
@@ -233,6 +236,7 @@ public:
         ChromeBox dropZoneRect;
 
         std::vector<RenderedPinSquare> pinSquares;
+        std::vector<RenderedRow> iconPinTiles;
         std::vector<RenderedFolder> folderHeadings;
         std::vector<RenderedFeedRow> feedRows;
         std::vector<TabGroupView::GroupVisualItem> groupHeadings;
@@ -271,6 +275,7 @@ public:
         std::function<void()> onBack;
         std::function<void()> onForward;
         std::function<void()> onReload;
+        std::function<void()> onLogoHome;
         std::function<void()> onToggleFold;
         std::function<void(std::string_view spaceId)> onSwitchSpace;
         std::function<void()> onBookmarksDoor;
@@ -360,6 +365,8 @@ public:
     bool iconCloseCrossVisible() const noexcept { return iconCloseCrossReady_; }
     float scrollY() const noexcept { return scrollY_; }
     void setScrollY(float yDip) noexcept { scrollY_ = std::max(0.0f, yDip); }
+    bool isDragging() const noexcept { return draggingResize_ || draggingTab_; }
+    bool isResizing() const noexcept { return draggingResize_; }
 
 private:
     enum class EditKind { None, TabTitle, PinLetter, FolderName, GroupName };

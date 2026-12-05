@@ -134,19 +134,26 @@ public:
                      bool detaching = false);
     bool moveOutOfGroup(const std::vector<std::string>& carriedIds,
                         std::optional<std::string_view> beforeLooseChromeId = std::nullopt);
+    bool moveLooseTabs(const std::vector<std::string>& carriedIds,
+                       std::optional<std::string_view> anchorChromeId,
+                       bool after);
     bool arrangeGroupedTabs();
     std::vector<uint64_t> visibleTabIdsInGroup(std::string_view groupId) const;
     bool removeEmptyGroup(std::optional<std::string_view> groupId);
 
-    // --- G5.2b: Close Intent, Put-Away, Batch Close, Ghosts & Auto-Close ---
+    // --- G5.2b / G5.4b: Tab Rename, Duplicate, Close Intent, Ghosts & Auto-Close ---
+    bool renameTab(uint64_t tabId, std::string_view newTitle);
+    uint64_t duplicateTab(uint64_t tabId);
     bool putsAway(const Tab& tab) const noexcept;
     bool closeTab(uint64_t tabId);
     bool closeRaw(uint64_t tabId);
     bool closeTabGroup(std::string_view groupId);
     bool clearTabs();
     bool closeTabsBelow(uint64_t tabId);
+    bool closeOtherTabs(uint64_t anchorTabId);
     bool closePickedTabs();
     bool reopen();
+    bool reopenGhostAt(size_t displayIndexFromNewest);
 
     std::optional<double> closeAfterSeconds() const;
     std::optional<std::string> staysReason(const Tab& tab) const;
@@ -188,6 +195,8 @@ private:
     bool closeTabsBatch(const std::vector<uint64_t>& ids, std::string_view kind, bool createBlankIfClearing = false);
     void archiveAndCloseTab(uint64_t tabId, bool isParked);
 
+    bool restoreSingleGhost(TabManager::ClosedTabGhost g);
+
     TabManager& tabManager_;
     core::Preferences& prefs_;
     core::Pins* pins_ = nullptr;
@@ -218,6 +227,7 @@ private:
     std::optional<std::string> activeBatchWasChromeId_;
     core::TabSwitcher switcher_;
     double lastAutoCloseCheck_ = 0.0;
+    double lastTickNow_ = 0.0;
 };
 
 } // namespace search::engine

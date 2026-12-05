@@ -1308,6 +1308,62 @@ bool TabChromeController::moveOutOfGroup(const std::vector<std::string>& carried
     return mutated;
 }
 
+bool TabChromeController::moveLooseTabs(const std::vector<std::string>& carriedIds,
+                                        std::optional<std::string_view> anchorChromeId,
+                                        bool after) {
+    if (carriedIds.empty()) return false;
+    std::unordered_set<std::string> movingSet(carriedIds.begin(), carriedIds.end());
+    if (anchorChromeId && movingSet.contains(std::string(*anchorChromeId))) {
+        return false;
+    }
+
+    std::vector<uint64_t> movingIds;
+    for (const auto& t : tabManager_.tabs()) {
+        if (!t || !movingSet.contains(t->chromeId())) continue;
+        if (t->isPinned() || t->groupId().has_value()) return false;
+        movingIds.push_back(t->id());
+    }
+    if (movingIds.empty()) return false;
+
+    bool mutated = false;
+    undoableMove([&]() {
+        std::vector<uint64_t> remaining;
+        remaining.reserve(tabManager_.tabs().size());
+        for (const auto& t : tabManager_.tabs()) {
+            if (t && !movingSet.contains(t->chromeId())) remaining.push_back(t->id());
+        }
+
+        size_t insertAt = remaining.size();
+        if (anchorChromeId) {
+            bool found = false;
+            for (size_t i = 0; i < remaining.size(); ++i) {
+                if (const Tab* rt = tabManager_.findTab(remaining[i]); rt && rt->chromeId() == *anchorChromeId) {
+                    insertAt = after ? (i + 1) : i;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        } else if (!after) {
+            for (size_t i = 0; i < remaining.size(); ++i) {
+                if (const Tab* rt = tabManager_.findTab(remaining[i]);
+                    rt && !rt->isPinned() && !rt->groupId().has_value()) {
+                    insertAt = i;
+                    break;
+                }
+            }
+        }
+
+        remaining.insert(remaining.begin() + static_cast<ptrdiff_t>(std::min(insertAt, remaining.size())),
+                         movingIds.begin(), movingIds.end());
+        tabManager_.reorderTabs(remaining);
+        arrangeGroupedTabs();
+        mutated = true;
+        return true;
+    });
+    return mutated;
+}
+
 bool TabChromeController::arrangeGroupedTabs() {
     std::vector<uint64_t> before;
     before.reserve(tabManager_.tabs().size());
@@ -1701,6 +1757,94 @@ bool TabChromeController::closeTabsBelow(uint64_t tabId) {
     return closeTabsBatch(going, "below");
 }
 
+bool TabChromeController::renameTab(uint64_t tabId, std::string_view newTitle) {
+    Tab* t = tabManager_.findTab(tabId);
+    if (!t) return false;
+    size_t start = 0;
+    size_t end = newTitle.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(newTitle[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(newTitle[end - 1]))) --end;
+    const std::string trimmed(newTitle.substr(start, end - start));
+
+    if (trimmed.empty()) {
+        if (!t->customName().has_value()) return false;
+        t->setCustomName(std::nullopt);
+    } else if (!t->customName().has_value() && trimmed == t->title()) {
+        return false;
+    } else {
+        t->setCustomName(trimmed);
+    }
+    if (t->isPinned()) {
+        t->setPin(t->pinId(), trimmed, t->pinHomeUrl());
+        saveSpacePins(true);
+    }
+    tabManager_.notifyTabUpdatedPublic(*t);
+    return true;
+}
+
+uint64_t TabChromeController::duplicateTab(uint64_t tabId) {
+    const Tab* src = tabManager_.findTab(tabId);
+    if (!src) return 0;
+    const auto idxOpt = tabManager_.indexOf(tabId);
+    const std::string url = src->internalPage() ? src->internalPage()->url : src->url();
+    NewTabOptions opts;
+    opts.select = true;
+    opts.isPrivate = src->isPrivate();
+    opts.openerTabId = src->id();
+    opts.groupId = src->groupId();
+    if (idxOpt) {
+        opts.insertIndex = *idxOpt + 1;
+    }
+    const uint64_t nid = tabManager_.newTab(url, opts);
+    if (nid != 0) {
+        arrangeGroupedTabs();
+    }
+    return nid;
+}
+
+bool TabChromeController::closeOtherTabs(uint64_t anchorTabId) {
+    const Tab* anchor = tabManager_.findTab(anchorTabId);
+    if (!anchor) return false;
+
+    std::unordered_set<std::string> keepChromeIds;
+    if (!selectedChromeIds_.empty() && selectedChromeIds_.contains(anchor->chromeId())) {
+        keepChromeIds = selectedChromeIds_;
+    } else {
+        keepChromeIds.insert(anchor->chromeId());
+    }
+
+    std::vector<uint64_t> going;
+    bool activeGoing = false;
+    for (const auto& t : tabManager_.tabs()) {
+        if (t && !t->isPinned() && !keepChromeIds.contains(t->chromeId())) {
+            going.push_back(t->id());
+            if (t->id() == tabManager_.activeTabId()) activeGoing = true;
+        }
+    }
+    if (going.empty()) return false;
+    if (activeGoing) tabManager_.selectTab(anchorTabId);
+
+    std::unordered_set<std::string> goingSet;
+    for (uint64_t id : going) {
+        if (const Tab* t = tabManager_.findTab(id)) goingSet.insert(t->chromeId());
+    }
+    for (size_t i = 0; i < tabGroups_.size(); ++i) {
+        bool anyLeft = false;
+        bool anyGoing = false;
+        for (const auto& t : tabManager_.tabs()) {
+            if (t && t->groupId() == tabGroups_[i].id) {
+                if (goingSet.contains(t->chromeId())) anyGoing = true;
+                else anyLeft = true;
+            }
+        }
+        if (anyGoing && !anyLeft) {
+            closedGroups_[tabGroups_[i].id] = ClosedGroupRecord{tabGroups_[i], i};
+        }
+    }
+    clearSelection();
+    return closeTabsBatch(going, "others");
+}
+
 bool TabChromeController::closePickedTabs() {
     const auto picked = pickedChromeIds();
     if (picked.empty()) return false;
@@ -1788,21 +1932,7 @@ bool TabChromeController::reopenBatch(std::string_view batchId) {
     return true;
 }
 
-bool TabChromeController::reopen() {
-    auto& ghosts = tabManager_.mutableClosedGhosts();
-    if (ghosts.empty()) return false;
-    if (hooks_.externalLastClosedUnix) {
-        if (const auto ext = hooks_.externalLastClosedUnix(); ext && *ext > ghosts.back().closedUnix) {
-            return false;
-        }
-    }
-    if (!ghosts.back().batchId.empty()) {
-        const std::string bid = ghosts.back().batchId;
-        return reopenBatch(bid);
-    }
-
-    TabManager::ClosedTabGhost g = std::move(ghosts.back());
-    ghosts.pop_back();
+bool TabChromeController::restoreSingleGhost(TabManager::ClosedTabGhost g) {
     if (const auto ip = core::InternalPage::parse(g.url)) {
         for (const auto& t : tabManager_.tabs()) {
             if (t && !t->isPrivate() && t->internalPage() && t->internalPage()->kind == ip->kindSlug()) {
@@ -1836,6 +1966,37 @@ bool TabChromeController::reopen() {
     const uint64_t id = tabManager_.restoreTab(g.url, g.title, ro);
     arrangeGroupedTabs();
     return id != 0;
+}
+
+bool TabChromeController::reopen() {
+    auto& ghosts = tabManager_.mutableClosedGhosts();
+    if (ghosts.empty()) return false;
+    if (hooks_.externalLastClosedUnix) {
+        if (const auto ext = hooks_.externalLastClosedUnix(); ext && *ext > ghosts.back().closedUnix) {
+            return false;
+        }
+    }
+    if (!ghosts.back().batchId.empty()) {
+        const std::string bid = ghosts.back().batchId;
+        return reopenBatch(bid);
+    }
+
+    TabManager::ClosedTabGhost g = std::move(ghosts.back());
+    ghosts.pop_back();
+    return restoreSingleGhost(std::move(g));
+}
+
+bool TabChromeController::reopenGhostAt(size_t displayIndexFromNewest) {
+    auto& ghosts = tabManager_.mutableClosedGhosts();
+    if (displayIndexFromNewest >= ghosts.size()) return false;
+    const size_t rawIndex = ghosts.size() - 1 - displayIndexFromNewest;
+    if (!ghosts[rawIndex].batchId.empty()) {
+        const std::string bid = ghosts[rawIndex].batchId;
+        return reopenBatch(bid);
+    }
+    TabManager::ClosedTabGhost g = std::move(ghosts[rawIndex]);
+    ghosts.erase(ghosts.begin() + static_cast<ptrdiff_t>(rawIndex));
+    return restoreSingleGhost(std::move(g));
 }
 
 std::optional<double> TabChromeController::closeAfterSeconds() const {
@@ -1987,9 +2148,11 @@ void TabChromeController::sweepAutoClose(std::function<void()> onDone) {
 }
 
 void TabChromeController::tick(double nowSeconds) {
-    if (switcher_.tick(nowSeconds)) {
-        // Reveal transition triggered; UI observes switcher_.isVisible() in G5.4.
+    if (lastTickNow_ > 0.0 && nowSeconds > lastTickNow_) {
+        const double dt = std::min(1.0, nowSeconds - lastTickNow_);
+        switcher_.tick(dt);
     }
+    lastTickNow_ = nowSeconds;
     if (lastAutoCloseCheck_ <= 0.0 || nowSeconds - lastAutoCloseCheck_ >= 60.0) {
         lastAutoCloseCheck_ = nowSeconds;
         sweepAutoClose();

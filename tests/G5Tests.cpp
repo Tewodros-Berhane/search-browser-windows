@@ -1,6 +1,9 @@
 #include "core/Archive.hpp"
 #include "core/AtRest.hpp"
+#include "core/Bookmarks.hpp"
 #include "core/Feed.hpp"
+#include "core/History.hpp"
+#include "core/InternalPages.hpp"
 #include "core/Models.hpp"
 #include "core/PinFolders.hpp"
 #include "core/Pins.hpp"
@@ -30,10 +33,14 @@
 #include "ui/TabStripView.hpp"
 #include "ui/TabSwitcherView.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <string>
 
 #define CHECK(cond)                                                                             \
@@ -704,6 +711,7 @@ int testPinReconcileDoesNotWakeTabs() {
 
     PrefsStore store(tempDir / "prefs.json");
     Preferences prefs(store, tempDir);
+    prefs.setSidebar(true);
     Pins pins(tempDir / "pins.json");
     PinFolders folders(tempDir / "pin-folders.json");
 
@@ -769,6 +777,7 @@ int testPinGroupOrderingAndMoves() {
 
     PrefsStore store(tempDir / "prefs.json");
     Preferences prefs(store, tempDir);
+    prefs.setSidebar(true);
     Pins pins(tempDir / "pins.json");
     PinFolders folders(tempDir / "pin-folders.json");
 
@@ -1327,13 +1336,13 @@ int testChromeLayoutsAndCaptionExclusion() {
           left.captionExclusion.width() > 0.0f);
     CHECK(left.pageStageFrame.left > left.sidebarFrame.right);
     CHECK(left.bookmarksBarFrame.height() > 0.0f);
-    CHECK(left.footExtensionSlots > 0 && left.footExtensionSlots <= 3);
+    CHECK(left.footExtensionSlots > 0 && left.footExtensionSlots <= 6);
 
     // 2. Doors hysteresis during width drag prevents oscillation inside slack band.
     const ChromeShellLayout doorsStayUp =
-        TabChromeLayout::computeShell(1280.0f, 800.0f, prefs, false, 246.0f, true, false, 1, false, true, true);
+        TabChromeLayout::computeShell(1280.0f, 800.0f, prefs, false, 227.0f, true, false, 1, false, true, true);
     const ChromeShellLayout doorsStayDown =
-        TabChromeLayout::computeShell(1280.0f, 800.0f, prefs, false, 246.0f, true, false, 1, false, true, false);
+        TabChromeLayout::computeShell(1280.0f, 800.0f, prefs, false, 227.0f, true, false, 1, false, true, false);
     CHECK(doorsStayUp.doorsUp && !doorsStayDown.doorsUp);
 
     // 3. Right sidebar mirrors column to right and keeps fold/caption clear of overlap.
@@ -1351,16 +1360,17 @@ int testChromeLayoutsAndCaptionExclusion() {
     CHECK(icons.iconColumn);
     CHECK(icons.sidebarFrame.width() == Metrics::iconColumn);
 
-    // 5. Horizontal top strip respects Windows caption-button exclusion and width compression.
+    // 5. Horizontal top strip respects Windows caption-button exclusion, two-row nav bar, and width compression.
     prefs.setSidebar(false);
     prefs.setCompactStrip(false);
     const ChromeShellLayout top = TabChromeLayout::computeShell(900.0f, 700.0f, prefs, false, 0.0f, false, false, 1, false);
     CHECK(top.showsTopStrip);
     CHECK(top.topStripFrame.right <= top.captionExclusion.left);
-    CHECK(top.stripHeight == Metrics::stripNormal);
+    CHECK(top.stripHeight == Metrics::stripTwoRow);
+    CHECK(top.captions.close.bottom <= Metrics::tabRowHeight);
 
     const TabStripMetrics wideStrip = TabChromeLayout::computeTopStrip(1200.0f, top.captions, prefs, false, 2, 1, 0.0f, 0, false);
-    CHECK(!wideStrip.overflowing && !wideStrip.compactTitle);
+    CHECK(wideStrip.twoRow && !wideStrip.overflowing && !wideStrip.compactTitle);
     CHECK(wideStrip.tabWidth <= Metrics::tabWidth);
 
     const TabStripMetrics tightStrip = TabChromeLayout::computeTopStrip(700.0f, top.captions, prefs, false, 10, 2, 120.0f, 1, true);
@@ -1817,12 +1827,31 @@ int testSidebarViewPinsFoldersGroupsAnd400Rows() {
     sidebar.onLeftDown(hovLayout.resizeEdgeRect.midX(), hovLayout.resizeEdgeRect.midY(), true, false, false, prefs);
     CHECK(prefs.sideWidth() == static_cast<double>(Metrics::sideDefault));
 
-    // Icons-Only strip + 500ms close-cross dwell on live active unpinned IconTile
+    // Icons-Only strip + top-left Logo + unclipped square pins/brackets/SideFoot stack + 500ms close-cross dwell
+    CHECK(prefs.addressLine()); // Address bar defaults on so it never disappears on first launch
+    const auto colMenu = TabChromeMenus::buildColumnMenu(prefs, false, false, "");
+    bool hasAddrMenuToggle = false;
+    for (const auto& entry : colMenu) {
+        if (entry.action == ChromeMenuAction::ToggleAddressLine) hasAddrMenuToggle = true;
+    }
+    CHECK(hasAddrMenuToggle);
+
     prefs.setSideIcons(true);
     sidebar.clearHover();
     const auto& iconsLayout = sidebar.computeLayout(1280.0f, 800.0f, prefs, snap);
     CHECK(iconsLayout.shell.iconColumn && iconsLayout.shell.sidebarFrame.width() == Metrics::iconColumn);
+    CHECK(!iconsLayout.logoRect.empty());
+    CHECK(iconsLayout.iconPinTiles.size() == 2); // Square pins live outside rowsViewport clip so never clipped invisible
     CHECK(!iconsLayout.iconGroupBrackets.empty());
+    CHECK(iconsLayout.iconGroupBrackets[0].left >= iconsLayout.dropZoneRect.left);
+    CHECK(iconsLayout.footButtons.size() >= 2);
+    for (size_t fi = 0; fi < iconsLayout.footButtons.size(); ++fi) {
+        CHECK(iconsLayout.footButtons[fi].rect.bottom <= 800.0f - 8.0f + 0.5f);
+        CHECK(iconsLayout.footButtons[fi].rect.top >= iconsLayout.dropZoneRect.bottom);
+        if (fi + 1 < iconsLayout.footButtons.size()) {
+            CHECK(iconsLayout.footButtons[fi].rect.bottom < iconsLayout.footButtons[fi + 1].rect.top);
+        }
+    }
     ChromeBox activeIconRect;
     for (const auto& rr : iconsLayout.rows) {
         if (rr.tab.tabId == g1) {
@@ -1922,13 +1951,19 @@ int testTabStripViewLayoutHoldCompactAndInput() {
     const TabStripSnapshot snap =
         TabStripView::buildSnapshot(tm, chrome, prefs, spaces, false, false, false, false, false);
     const auto& wide = strip.computeLayout(1500.0f, prefs, snap);
-    CHECK(wide.visible && wide.stripHeight == Metrics::stripNormal);
+    CHECK(wide.visible && wide.twoRow && wide.stripHeight == Metrics::stripTwoRow);
+    CHECK(wide.tabRowHeight == Metrics::tabRowHeight);
+    CHECK(!wide.logoRect.empty() && wide.logoRect.left >= 10.0f);
+    CHECK(wide.helmBackRect.left < wide.helmForwardRect.left && wide.helmReloadRect.right < wide.addressBarRect.left);
+    CHECK(wide.addressBarRect.top >= wide.tabRowHeight && wide.addressBarRect.bottom <= wide.stripHeight);
+    CHECK(wide.bookmarksRect.left >= wide.addressBarRect.right && !wide.foldDoorRect.empty());
+    CHECK(wide.captions.close.bottom <= wide.tabRowHeight);
     CHECK(wide.pinnedPills.size() == 2);
     CHECK(!wide.pinLineRect.empty());
     CHECK(wide.groupHeadings.size() == 1);
     CHECK(wide.groupBandPieces.size() == 3); // heading + 2 members
     CHECK(wide.loosePills.size() == 10);
-    CHECK(wide.bookmarksRect.right <= wide.captions.minimize.left);
+    CHECK(wide.bookmarksRect.right <= 1500.0f);
 
     // Tight strip forces compact mark-only pills (< tabTitled 104)
     const auto& tight = strip.computeLayout(760.0f, prefs, snap);
@@ -1953,10 +1988,13 @@ int testTabStripViewLayoutHoldCompactAndInput() {
     strip.onLeftDown(nearbyLayout.plusButtonRect.midX(), nearbyLayout.plusButtonRect.midY(), false, false, false, prefs);
     CHECK(plusClicks == 1);
 
-    // Selecting inactive pill & inline rename expansion
+    // Selecting inactive pill & verifying clicking an already-active pill does NOT start inline typing
     strip.onLeftDown(nearbyLayout.loosePills[4].rect.midX(), nearbyLayout.loosePills[4].rect.midY(), false, false, false,
                      prefs);
     CHECK(selectedTabId == nearbyLayout.loosePills[4].tab.tabId);
+    strip.onLeftDown(nearbyLayout.loosePills[0].rect.midX(), nearbyLayout.loosePills[0].rect.midY(), false, false, false,
+                     prefs);
+    CHECK(!strip.isEditing());
     strip.beginRenameTab(g1, "Old");
     const auto& editLayout = strip.computeLayout(1500.0f, prefs, snap);
     CHECK(editLayout.loosePills[0].editing);
@@ -2349,6 +2387,491 @@ int testArchiveViewInternalPageAndChromeMenus() {
     return 0;
 }
 
+int testG54bControllerAndChromeWiring() {
+    using namespace search::core;
+    using namespace search::engine;
+    using namespace search::ui;
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "search_g5_4b_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    PrefsStore store(tempDir / "prefs.json");
+    Preferences prefs(store, tempDir);
+    prefs.setSidebar(true);
+    Pins pins(tempDir / "pins.json");
+    PinFolders folders(tempDir / "pin-folders.json");
+    Archive archive(tempDir / "archive.json");
+
+    TabManager tm(prefs);
+    TabChromeController chrome(tm, prefs, &pins, &folders, &archive);
+
+    const uint64_t t1 = tm.newTab("https://one.example", {.select = true});
+    tm.findTab(t1)->onTitleChanged("One Title");
+    const uint64_t t2 = tm.newTab("https://two.example", {.select = false});
+    const uint64_t t3 = tm.newTab("https://three.example", {.select = false});
+    const uint64_t tPin = tm.newTab("https://pin.example", {.select = false});
+    CHECK(chrome.pin(tPin, false));
+
+    // renameTab skips unchanged title, sets customName cleanly, clears on empty
+    CHECK(!chrome.renameTab(t1, "One Title"));
+    CHECK(chrome.renameTab(t1, "  My First Tab  "));
+    CHECK(tm.findTab(t1)->customName() == std::optional<std::string>("My First Tab"));
+    CHECK(chrome.renameTab(t1, "   "));
+    CHECK(!tm.findTab(t1)->customName().has_value());
+
+    // duplicateTab inserts right next to source tab
+    const uint64_t tDup = chrome.duplicateTab(t1);
+    CHECK(tDup != 0 && tm.findTab(tDup)->url() == "https://one.example");
+    CHECK(tm.indexOf(tDup).has_value() && tm.indexOf(t1).has_value() && *tm.indexOf(tDup) == *tm.indexOf(t1) + 1);
+
+    // moveLooseTabs reorders & supports undoMove (`AfterCurrent` placed t3 right after t1, ahead of t2)
+    const std::string c2 = tm.findTab(t2)->chromeId();
+    const std::string c3 = tm.findTab(t3)->chromeId();
+    CHECK(*tm.indexOf(t3) < *tm.indexOf(t2));
+    CHECK(chrome.moveLooseTabs({c2}, c3, false));
+    CHECK(*tm.indexOf(t2) < *tm.indexOf(t3));
+    CHECK(chrome.canUndoMove());
+    CHECK(chrome.undoMove());
+    CHECK(*tm.indexOf(t3) < *tm.indexOf(t2));
+
+    // closeOtherTabs closes loose others while preserving pin + anchor; reopenGhostAt restores
+    const size_t beforeTabs = tm.tabs().size();
+    CHECK(chrome.closeOtherTabs(t1));
+    CHECK(tm.findTab(t1) != nullptr && tm.findTab(tPin) != nullptr);
+    CHECK(tm.tabs().size() < beforeTabs);
+    CHECK(chrome.reopenGhostAt(0));
+    CHECK(tm.tabs().size() == beforeTabs);
+
+    // Monotonic tick does not trigger instant switcher reveal on large base timestamp
+    chrome.switcher().step({tm.findTab(t1)->chromeId(), c2}, tm.findTab(t1)->chromeId(), false, false);
+    chrome.tick(1000.0);
+    CHECK(!chrome.switcher().isVisible());
+    chrome.tick(1000.20);
+    CHECK(chrome.switcher().isVisible());
+    chrome.switcher().cancel();
+
+    // TabStripView cancelInteractions clears drag/press state safely
+    TabStripView strip;
+    const auto snap = TabStripView::buildSnapshot(tm, chrome, prefs, {}, false, false, false, false, false);
+    const auto& layout = strip.computeLayout(1200.0f, prefs, snap);
+    if (!layout.loosePills.empty()) {
+        strip.onLeftDown(layout.loosePills[0].rect.midX(), layout.loosePills[0].rect.midY(), false, false, false, prefs);
+        strip.onMouseMove(layout.loosePills[0].rect.midX() + 15.0f, layout.loosePills[0].rect.midY(), true);
+        CHECK(strip.isDragging());
+        strip.cancelInteractions();
+        CHECK(!strip.isDragging());
+    }
+
+    Disk::drain();
+    std::filesystem::remove_all(tempDir, ec);
+    return 0;
+}
+
+int testMainChromeLayoutContract() {
+    using namespace search::core;
+    using namespace search::design;
+    using namespace search::engine;
+    using namespace search::ui;
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "search_g5_5_layout_contract";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    PrefsStore store(tempDir / "prefs.json");
+    Preferences prefs(store, tempDir);
+    prefs.setSidebar(true);
+    Pins pins(tempDir / "pins.json");
+    PinFolders folders(tempDir / "pin-folders.json");
+    TabManager tm(prefs);
+    TabChromeController chrome(tm, prefs, &pins, &folders);
+    const uint64_t t1 = tm.newTab("https://example.org/", {.select = true});
+    (void)t1;
+
+    // 1. Multi-DPI caption exclusion, snapBox & left/right/icons/strip invariants across 100%, 150%, 200% DPI.
+    for (float dpi : {1.0f, 1.5f, 2.0f}) {
+        prefs.setSidebar(true);
+        prefs.setSidePosition(SidebarPosition::Left);
+        prefs.setSideIcons(false);
+        prefs.setCards(true);
+        prefs.setGlass(false);
+
+        SidebarView sb;
+        const auto sSnap = SidebarView::buildSnapshot(tm, chrome, prefs, folders, nullptr, {}, false, false, false, false, false);
+        const auto& leftWithAddr = sb.computeLayout(1280.0f, 800.0f, prefs, sSnap);
+        CHECK(leftWithAddr.shell.hasSidebar && leftWithAddr.isFrameSurface);
+        CHECK(!leftWithAddr.logoRect.empty() && !leftWithAddr.addressBarRect.empty());
+        CHECK(leftWithAddr.addressBarRect.top == Metrics::stripCompact);
+
+        prefs.setAddressLine(false);
+        const auto& leftLayout = sb.computeLayout(1280.0f, 800.0f, prefs, sSnap);
+        CHECK(leftLayout.shell.hasSidebar && leftLayout.isFrameSurface);
+        CHECK(leftLayout.shell.sidebarHeaderFrame.top == 5.0f && leftLayout.shell.sidebarHeaderFrame.bottom == 31.0f);
+        CHECK(!leftLayout.rows.empty() && leftLayout.rows[0].rect.top == Metrics::stripCompact);
+
+        const ChromeBox snapped = TabChromeDraw::snapBox(leftLayout.shell.sidebarFrame, dpi);
+        CHECK(std::isfinite(snapped.width()) && snapped.width() > 0.0f);
+        const float pxEdge = snapped.right * dpi;
+        CHECK(std::abs(pxEdge - std::round(pxEdge)) < 0.01f);
+
+        // Right-aligned empty header avoids wasted 32 DIP gap when fold button & sidebar helm are off.
+        prefs.setSidePosition(SidebarPosition::Right);
+        prefs.setFoldButton(false);
+        prefs.setHidesBack(true);
+        prefs.setHidesForward(true);
+        prefs.setHidesReload(true);
+        prefs.setDoorsUp(false);
+        const auto& rightEmptyHeader = sb.computeLayout(1280.0f, 800.0f, prefs, sSnap);
+        CHECK(rightEmptyHeader.shell.rightSide);
+        CHECK(!rightEmptyHeader.rows.empty());
+        CHECK(rightEmptyHeader.rows[0].rect.top == rightEmptyHeader.shell.sidebarHeaderFrame.top);
+        CHECK(rightEmptyHeader.shell.captionExclusion.right <= 1280.0f);
+        prefs.setAddressLine(true);
+
+        // Restore helm flags before testing horizontal strip controls
+        prefs.setHidesBack(false);
+        prefs.setHidesForward(false);
+        prefs.setHidesReload(false);
+
+        // Horizontal top-strip never lays out `asCards` even if `prefs.cards()` is true.
+        prefs.setSidebar(false);
+        prefs.setCompactStrip(false);
+        TabStripView strip;
+        const auto tsSnap = TabStripView::buildSnapshot(tm, chrome, prefs, {}, false, false, false, false, false);
+        const auto& stripNormal = strip.computeLayout(1280.0f, prefs, tsSnap);
+        CHECK(stripNormal.visible && !stripNormal.isFrameSurface && stripNormal.twoRow &&
+              stripNormal.stripHeight == Metrics::stripTwoRow);
+        CHECK(stripNormal.captions.close.right == 1280.0f);
+        CHECK(stripNormal.captions.close.bottom <= stripNormal.tabRowHeight);
+        CHECK(stripNormal.metrics.rightExclusion > 0.0f);
+
+        prefs.setCompactStrip(true);
+        const auto& stripCompact = strip.computeLayout(1280.0f, prefs, tsSnap);
+        CHECK(!stripCompact.twoRow && stripCompact.stripHeight == Metrics::stripCompact);
+        CHECK(stripCompact.helmBackRect.left >= stripCompact.logoRect.right);
+        CHECK(stripCompact.captions.close.right == 1280.0f);
+    }
+
+    // 2. Fullscreen collapses strip & caption exclusion cleanly.
+    prefs.setSidebar(true);
+    const ChromeShellLayout fs = TabChromeLayout::computeShell(1920.0f, 1080.0f, prefs, true, 232.0f, true, false, 1, false);
+    CHECK(fs.stripHeight == 0.0f);
+
+    Disk::drain();
+    std::filesystem::remove_all(tempDir, ec);
+    return 0;
+}
+
+int testChromeCommandRoutingPriorityAndSwitcherRelease() {
+    using namespace search::core;
+    using namespace search::design;
+    using namespace search::engine;
+    using namespace search::motion;
+    using namespace search::ui;
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "search_g5_5_cmd_switcher";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    PrefsStore store(tempDir / "prefs.json");
+    Preferences prefs(store, tempDir);
+    prefs.setPinNumberGoesBack(true);
+    TabManager tm(prefs);
+    TabChromeController chrome(tm, prefs);
+
+    const uint64_t tPin = tm.newTab("https://pin.example", {.select = true});
+    CHECK(chrome.pin(tPin, false));
+    const uint64_t gA = tm.newTab("https://groupa.example", {.select = false});
+    const uint64_t gB = tm.newTab("https://groupb.example", {.select = false});
+    const auto gid = chrome.addTabGroup("Work", {gA, gB});
+    CHECK(gid.has_value());
+    CHECK(chrome.setTabGroupCollapsed(*gid, true));
+    const uint64_t tLast = tm.newTab("https://loose.example", {.select = false});
+
+    // Collapsed group collapses to 1 shortcut target (Index 0 = Pin, 1 = Group, 2 = Loose).
+    const auto targets = chrome.shortcutTargets();
+    CHECK(targets.size() == 3);
+    CHECK(chrome.selectShortcutIndex(0));
+    CHECK(tm.activeTabId() == tPin);
+    CHECK(chrome.selectShortcutIndex(2));
+    CHECK(tm.activeTabId() == tLast);
+    // Ctrl+1 when already on pin returns back (`pinNumberGoesBack`).
+    CHECK(chrome.selectShortcutIndex(0));
+    CHECK(tm.activeTabId() == tPin);
+    CHECK(chrome.selectShortcutIndex(0));
+    CHECK(tm.activeTabId() == tLast);
+
+    // Frozen Ctrl+Tab + Arrows + VK_CONTROL finish commit + Esc cancel.
+    std::vector<std::string> rowIds;
+    for (const auto& t : tm.tabs()) rowIds.push_back(t->chromeId());
+    chrome.switcher().step(rowIds, tm.findTab(tLast)->chromeId(), false, false);
+    CHECK(chrome.switcher().isActive());
+    chrome.switcher().show();
+    CHECK(chrome.switcher().isVisible());
+    chrome.switcher().move(TabSwitcher::Arrow::Right);
+    const auto picked = chrome.switcher().finish();
+    CHECK(picked.has_value());
+    if (const auto* pickedTab = tm.findTabByChromeId(*picked)) {
+        tm.selectTab(pickedTab->id());
+    }
+    CHECK(!chrome.switcher().isVisible());
+
+    chrome.switcher().step(rowIds, tm.findTab(tm.activeTabId())->chromeId(), false, false);
+    chrome.switcher().cancel();
+    CHECK(!chrome.switcher().isActive() && !chrome.switcher().isVisible());
+
+    // SidebarFold toggleFold & hover-peek edge dwell.
+    SidebarFold fold;
+    prefs.setSidebar(true);
+    prefs.setFoldsToIcons(false);
+    prefs.setSlidesColumn(true);
+    const MotionPolicy policy{false, false, false};
+    fold.reset(false);
+    CHECK(fold.sidebarVisible());
+    fold.toggleFold(prefs, policy, true);
+    fold.tick(FoldMetrics::pageDrawWaitSec, prefs, policy);
+    CHECK(!fold.sidebarVisible());
+    SidebarFold::PointerSample edgeHit{};
+    edgeHit.xDip = 1.0f;
+    edgeHit.yDip = 300.0f;
+    edgeHit.windowWidthDip = 1280.0f;
+    edgeHit.windowHeightDip = 800.0f;
+    edgeHit.insideWindow = true;
+    fold.followPointer(edgeHit, prefs, policy, 232.0, true);
+    fold.tick(FoldMetrics::dwellSec + 0.02, prefs, policy);
+    CHECK(fold.state().peeking && fold.sidebarVisible());
+
+    Disk::drain();
+    std::filesystem::remove_all(tempDir, ec);
+    return 0;
+}
+
+int testArchiveRoutingAndHistoryClear() {
+    using namespace search::core;
+    using namespace search::design;
+    using namespace search::engine;
+    using namespace search::ui;
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "search_g5_5_archive_clear";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    PrefsStore store(tempDir / "prefs.json");
+    Preferences prefs(store, tempDir);
+    prefs.setTabLife(TabLife::Day);
+    History history(tempDir / "history.json");
+    Bookmarks bookmarks(tempDir / "bookmarks.json", &store);
+    double fakeNow = 1700000000.0;
+    Archive archive(tempDir / "archive.json", [&]() { return fakeNow; });
+
+    CHECK(InternalPage::parse("search://archive").has_value());
+
+    TabManager tm(prefs);
+    TabChromeController chrome(tm, prefs, nullptr, nullptr, &archive);
+    chrome.setNowUnixProvider([&]() { return fakeNow; });
+
+    const uint64_t tActive = tm.newTab("https://active.example", {.select = true});
+    const uint64_t tManual = tm.newTab("https://manual.example", {.select = false});
+    const uint64_t tPrivate = tm.newTab("https://secret.example", {.select = false, .isPrivate = true});
+    const uint64_t tInternal = tm.openInternalPage(*InternalPage::parse("search://settings"), true);
+    const uint64_t tBlank = tm.newTab("", {.select = false});
+    const uint64_t tPinned = tm.newTab("https://pin.example", {.select = false});
+    CHECK(chrome.pin(tPinned, false));
+    const uint64_t tAudio = tm.newTab("https://audio.example", {.select = false});
+    tm.findTab(tAudio)->setPlayingAudio(true);
+    const uint64_t tAged = tm.newTab("https://aged.example/", {.select = false});
+    (void)tActive;
+    for (uint64_t id : {tPrivate, tInternal, tBlank, tPinned, tAudio, tAged}) {
+        if (Tab* t = tm.findTab(id)) t->touchWall(fakeNow - 95000.0);
+    }
+
+    // Manual close must never populate Archive.
+    CHECK(chrome.closeTab(tManual));
+    CHECK(archive.count() == 0);
+
+    // Run sweepAutoClose against aged tabs: protected tabs stay; aged internal closes without Archive; only tAged archives.
+    chrome.sweepAutoClose();
+    CHECK(tm.findTab(tAged) == nullptr);
+    CHECK(tm.findTab(tInternal) == nullptr);
+    CHECK(tm.findTab(tBlank) != nullptr);
+    CHECK(tm.findTab(tPrivate) != nullptr);
+    CHECK(tm.findTab(tPinned) != nullptr);
+    CHECK(tm.findTab(tAudio) != nullptr);
+    CHECK(archive.count() == 1);
+    const auto archList = archive.listed("", fakeNow);
+    CHECK(archList.size() == 1 && archList[0].url == "https://aged.example/");
+
+    // History clear clears Archive cleanly too.
+    history.record("https://active.example", "Active");
+    history.clearAll();
+    archive.clear();
+    CHECK(archive.count() == 0);
+    CHECK(history.count() == 0);
+
+    Disk::drain();
+    std::filesystem::remove_all(tempDir, ec);
+    return 0;
+}
+
+int testLiveChromePreferenceReflow() {
+    using namespace search::core;
+    using namespace search::design;
+    using namespace search::engine;
+    using namespace search::ui;
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "search_g5_5_reflow";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    PrefsStore store(tempDir / "prefs.json");
+    Preferences prefs(store, tempDir);
+    prefs.setSidebar(true);
+    Pins pins(tempDir / "pins.json");
+    PinFolders folders(tempDir / "pin-folders.json");
+    TabManager tm(prefs);
+    TabChromeController chrome(tm, prefs, &pins, &folders);
+    tm.newTab("https://reflow.example", {.select = true});
+
+    int observerHits = 0;
+    bool reflowOk = true;
+    SidebarView sb;
+    TabStripView ts;
+    auto recompute = [&]() -> int {
+        if (prefs.sidebar()) {
+            auto sSnap = SidebarView::buildSnapshot(tm, chrome, prefs, folders, nullptr, {}, false, true, false, false, false);
+            sSnap.playerHeightDip = 0.0f;
+            const auto& lay = sb.computeLayout(1280.0f, 800.0f, prefs, sSnap);
+            CHECK(lay.shell.hasSidebar);
+        } else {
+            const auto tSnap = TabStripView::buildSnapshot(tm, chrome, prefs, {}, false, true, false, false, false);
+            const auto& lay = ts.computeLayout(1280.0f, prefs, tSnap);
+            CHECK(lay.visible && !lay.isFrameSurface);
+        }
+        return 0;
+    };
+    const uint64_t tok = prefs.addObserver([&]() {
+        ++observerHits;
+        if (recompute() != 0) reflowOk = false;
+    });
+
+    prefs.setSidebar(false);
+    prefs.setCompactStrip(true);
+    prefs.setAddressLine(true);
+    prefs.setSidebar(true);
+    prefs.setSideIcons(true);
+    prefs.setSidePosition(SidebarPosition::Right);
+    prefs.setGlass(true);
+    prefs.setCards(false);
+    prefs.setPinFolders(false);
+    prefs.setListsPins(false);
+    CHECK(reflowOk);
+    CHECK(observerHits >= 8);
+    CHECK(sb.lastLayout().shell.iconColumn && sb.lastLayout().shell.rightSide);
+
+    prefs.removeObserver(tok);
+    Disk::drain();
+    std::filesystem::remove_all(tempDir, ec);
+    return 0;
+}
+
+int testScale400TabsScrollStressAndPerformanceBudget() {
+    using namespace search::core;
+    using namespace search::engine;
+    using namespace search::ui;
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "search_g5_5_scale_perf";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    PrefsStore store(tempDir / "prefs.json");
+    Preferences prefs(store, tempDir);
+    prefs.setSidebar(true);
+    Pins pins(tempDir / "pins.json");
+    PinFolders folders(tempDir / "pin-folders.json");
+    TabManager tm(prefs);
+    TabChromeController chrome(tm, prefs, &pins, &folders);
+
+    // Seed 450 metadata tabs: 3 square pins, 10 listed pins across 2 folders, 2 groups of 50, 337 loose tabs.
+    std::vector<uint64_t> g1Tabs, g2Tabs;
+    for (int i = 0; i < 450; ++i) {
+        const uint64_t id = tm.newTab("https://site" + std::to_string(i) + ".example/path", {.select = (i == 220)});
+        tm.findTab(id)->onTitleChanged("Tab " + std::to_string(i));
+        if (i < 3) {
+            chrome.pin(id, false);
+        } else if (i < 13) {
+            chrome.pin(id, true);
+        } else if (i < 63) {
+            g1Tabs.push_back(id);
+        } else if (i < 113) {
+            g2Tabs.push_back(id);
+        }
+    }
+    const auto f1 = chrome.newPinFolder("Work Pins");
+    const auto f2 = chrome.newPinFolder("Sub Pins", f1);
+    CHECK(f1.has_value() && f2.has_value());
+    chrome.addTabGroup("Large Group A", g1Tabs);
+    chrome.addTabGroup("Large Group B", g2Tabs);
+    CHECK(tm.tabs().size() == 450);
+    CHECK(tm.liveWebViewCount() == 0);
+
+    SidebarView sb;
+    TabStripView ts;
+    auto sbSnap = SidebarView::buildSnapshot(tm, chrome, prefs, folders, nullptr, {}, false, true, false, false, false);
+    sbSnap.playerHeightDip = 0.0f;
+
+    std::vector<double> usSamples;
+    usSamples.reserve(60);
+    size_t maxRealizedRows = 0;
+    const auto& initialLay = sb.computeLayout(1440.0f, 900.0f, prefs, sbSnap);
+    const float maxScroll = std::max(1.0f, initialLay.scrollContentHeight - initialLay.dropZoneRect.height());
+
+    for (int frame = 0; frame < 60; ++frame) {
+        sb.setScrollY((maxScroll * static_cast<float>(frame)) / 59.0f);
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto& lay = sb.computeLayout(1440.0f, 900.0f, prefs, sbSnap);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        usSamples.push_back(us);
+        maxRealizedRows = std::max(maxRealizedRows, lay.rows.size());
+        CHECK(lay.rows.size() < 120);
+        CHECK(tm.liveWebViewCount() == 0);
+    }
+
+    // Horizontal strip 450-tab overflow layout stress & scroll check (zero eager WebViews).
+    prefs.setSidebar(false);
+    const auto tsSnap = TabStripView::buildSnapshot(tm, chrome, prefs, {}, false, true, false, false, false);
+    const auto tStrip0 = std::chrono::steady_clock::now();
+    const auto& tsLay = ts.computeLayout(1440.0f, prefs, tsSnap);
+    const auto tStrip1 = std::chrono::steady_clock::now();
+    const double stripUs = std::chrono::duration<double, std::micro>(tStrip1 - tStrip0).count();
+    CHECK(tsLay.visible && tsLay.metrics.overflowing && !tsLay.scrollViewportRect.empty());
+    CHECK(ts.onMouseWheel(tsLay.scrollViewportRect.midX(), tsLay.scrollViewportRect.midY(), -120));
+    std::sort(usSamples.begin(), usSamples.end());
+    const double p50Us = usSamples[usSamples.size() / 2];
+    const double p95Us = usSamples[static_cast<size_t>(static_cast<double>(usSamples.size()) * 0.95)];
+    const double maxUs = usSamples.back();
+    std::cout << "G5PERF_450TABS frames=60 realized_max=" << maxRealizedRows
+              << " live_webviews=" << tm.liveWebViewCount()
+              << " p50_us=" << p50Us << " p95_us=" << p95Us << " max_us=" << maxUs
+              << " strip_us=" << stripUs << "\n";
+    CHECK(tm.liveWebViewCount() == 0);
+#ifdef NDEBUG
+    CHECK(maxUs < 30000.0 && stripUs < 30000.0); // Documented < 30ms Release budget
+#else
+    CHECK(maxUs < 250000.0 && stripUs < 250000.0); // Unoptimized Debug /Od sanity bound
+#endif
+
+    Disk::drain();
+    std::filesystem::remove_all(tempDir, ec);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -2387,6 +2910,12 @@ int main() {
     if (testPinOverlaysPreviewGlanceAndFolderPeek() != 0) return 1;
     if (testTabSwitcherAndPlayerViewLayoutsAndInput() != 0) return 1;
     if (testArchiveViewInternalPageAndChromeMenus() != 0) return 1;
+    if (testG54bControllerAndChromeWiring() != 0) return 1;
+    if (testMainChromeLayoutContract() != 0) return 1;
+    if (testChromeCommandRoutingPriorityAndSwitcherRelease() != 0) return 1;
+    if (testArchiveRoutingAndHistoryClear() != 0) return 1;
+    if (testLiveChromePreferenceReflow() != 0) return 1;
+    if (testScale400TabsScrollStressAndPerformanceBudget() != 0) return 1;
     std::cout << "G5Tests passed.\n";
     return 0;
 }

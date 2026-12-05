@@ -1,13 +1,19 @@
 #pragma once
 
+#include "core/Archive.hpp"
 #include "core/Bookmarks.hpp"
 #include "core/DesignTokens.hpp"
 #include "core/Engine.hpp"
 #include "core/History.hpp"
 #include "core/Motion.hpp"
+#include "core/PinFolders.hpp"
+#include "core/Pins.hpp"
 #include "core/Preferences.hpp"
 #include "engine/FaviconStore.hpp"
+#include "engine/LiveFolders.hpp"
 #include "engine/OmniboxController.hpp"
+#include "engine/PlayerController.hpp"
+#include "engine/TabChromeController.hpp"
 #include "engine/TabManager.hpp"
 #include "ui/BookmarksBar.hpp"
 #include "ui/CaptionButtons.hpp"
@@ -17,7 +23,13 @@
 #include "ui/InternalPageView.hpp"
 #include "ui/OmniboxOverlay.hpp"
 #include "ui/PageStage.hpp"
+#include "ui/PinOverlays.hpp"
+#include "ui/PlayerView.hpp"
 #include "ui/ScrollbarsPolicy.hpp"
+#include "ui/SidebarView.hpp"
+#include "ui/TabChromeMenus.hpp"
+#include "ui/TabStripView.hpp"
+#include "ui/TabSwitcherView.hpp"
 #include "ui/WindowFrame.hpp"
 #include "ui/WindowTitle.hpp"
 
@@ -81,7 +93,11 @@ private:
     void saveFrameNow(bool syncNow = true) const;
     void ensureAnimTimer();
     void stepAnimations();
-    bool handleShortcutKey(UINT vk, bool isRepeat);
+    bool handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView = false);
+    bool handleTabSwitcherKey(UINT vk, bool isRepeat, bool ctrl, bool shift, bool alt);
+    void commitTabSwitcher();
+    void cancelTabSwitcher();
+    std::vector<SidebarSpaceItem> currentSpaces() const;
     void enqueueUiTask(std::function<void()> fn);
     void drainUiTasks();
     void syncWindowTitleSoon();
@@ -96,12 +112,31 @@ private:
     BookmarksBar::Callbacks makeBookmarksBarCallbacks();
     HomeView::Callbacks makeHomeViewCallbacks();
     InternalPageView::Callbacks makeInternalPageCallbacks();
+    void wireChromeCallbacks();
+    void selectTabFromChrome(uint64_t tabId);
+    void syncFoldVisibilityChange();
+    void closeTabFromChrome(uint64_t tabId);
+    void extendTabSelectionFromChrome(std::string_view chromeId, bool shiftHeld, bool ctrlHeld, bool isPin);
+    void commitActiveInlineEdit();
+    void cancelChromeDragInteractions();
+    void handleTabDroppedFromChrome(uint64_t draggedTabId, float xDip, float yDip, bool fromSidebar);
+    void handleSidebarContextMenu(const SidebarView::HitTarget& target, float xDip, float yDip);
+    void handleTabStripContextMenu(const TabStripView::HitTarget& target, float xDip, float yDip);
+    void showTabContextMenu(uint64_t tabId, bool horizontalStrip, float xDip, float yDip);
+    void showColumnContextMenu(float xDip, float yDip);
+    void showHelmContextMenu(bool isReload, bool isBack, float xDip, float yDip);
+    void executeChromeMenuAction(const ChromeMenuEntry& chosen);
+    void updateChromeHoverOverlays(float xDip, float yDip, bool leftButtonDown);
+    PopoverSide::Rect currentWorkAreaDip() const noexcept;
+    double engineMonotonicSec() const noexcept;
+    static void writeClipboardTextUtf8(HWND hwnd, std::string_view text);
 
     bool effectiveDark() const noexcept;
     bool effectiveSidebarMode() const noexcept;
     bool effectiveAsCards() const noexcept;
     bool effectiveShowCardFrame() const noexcept;
     float effectiveStripHeight() const noexcept;
+    float effectiveCaptionHeight() const noexcept;
     motion::MotionPolicy currentMotionPolicy() const noexcept;
 
     HWND hwnd_ = nullptr;
@@ -115,18 +150,24 @@ private:
     D2D1_RECT_F lastCardDip_{};
     D2D1_RECT_F lastBookmarksBarDip_{};
     D2D1_RECT_F lastAddressLineDip_{};
+    D2D1_RECT_F lastLogoDip_{};
     bool hasBookmarksBarDip_ = false;
     bool hasAddressLineDip_ = false;
+    bool hasLogoDip_ = false;
     RECT lastCardBoundsPx_{};
 
     bool sysDark_ = false;
     bool windowActive_ = true;
     bool trackingNcMouseLeave_ = false;
+    bool trackingClientMouseLeave_ = false;
     bool captionCaptured_ = false;
+    bool chromeCaptured_ = false;
     bool sidebarOpen_ = true;
     bool lastSidebarPref_ = true;
+    bool lastSideHidesPref_ = false;
     std::string windowId_ = "main";
     std::string activeSpaceId_ = models::Space::firstID;
+    std::string contextMenuFolderId_;
 
     motion::SpringValue sidebarWidth_{design::Metrics::sideDefault, motion::glideSpec};
     LARGE_INTEGER qpcFreq_{};
@@ -161,14 +202,30 @@ private:
     std::unique_ptr<core::History> history_;
     std::unique_ptr<core::Bookmarks> bookmarks_;
     std::unique_ptr<core::SiteSearch> siteSearch_;
+    std::unique_ptr<core::Pins> pins_;
+    std::unique_ptr<core::PinFolders> pinFolders_;
+    std::unique_ptr<core::Archive> archive_;
     std::unique_ptr<engine::FaviconStore> favicons_;
     std::unique_ptr<engine::TabManager> tabManager_;
+    std::unique_ptr<engine::TabChromeController> tabChrome_;
+    std::unique_ptr<engine::LiveFolders> liveFolders_;
+    std::unique_ptr<engine::PlayerController> playerCtrl_;
     std::unique_ptr<engine::OmniboxController> omniboxCtrl_;
     PageStage pageStage_;
     BookmarksBar bookmarksBar_;
+    SidebarView sidebarView_;
+    TabStripView tabStripView_;
+    PlayerView playerView_;
+    TabSwitcherView tabSwitcherView_;
+    PinPreviewOverlay pinPreviewOverlay_;
+    FolderPeekOverlay folderPeekOverlay_;
     HomeView homeView_;
     InternalPageView internalPageView_;
     OmniboxOverlay omniboxOverlay_;
+
+    LARGE_INTEGER engineLastTick_{};
+    bool ctrlHeld_ = false;
+    bool switcherCommittedOnCtrlUp_ = false;
 };
 
 } // namespace search::ui

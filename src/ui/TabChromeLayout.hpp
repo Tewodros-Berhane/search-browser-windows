@@ -60,6 +60,8 @@ struct TabStripMetrics {
     float farDoorsWidth = 0.0f;
     float roomWidth = 0.0f;
     float tabWidth = 0.0f;
+    float tabRowHeight = 0.0f;
+    bool twoRow = false;
     bool compactTitle = false;
     bool overflowing = false;
 
@@ -142,6 +144,7 @@ struct ChromeShellLayout {
     ChromeBox captionExclusion;
     ChromeBox topStripFrame;
     ChromeBox sidebarFrame;
+    ChromeBox logoFrame;
     ChromeBox sidebarHeaderFrame;
     ChromeBox foldButtonFrame;
     ChromeBox helmFrame;

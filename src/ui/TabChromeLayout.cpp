@@ -262,9 +262,15 @@ ChromeShellLayout TabChromeLayout::computeShell(float clientWidthDip,
     out.rightSide = (prefs.sidePosition() == design::SidebarPosition::Right);
     out.showsTopStrip = !prefs.sidebar();
 
-    const bool showCardFrame = fullScreen ? prefs.cardsInFullScreen() : prefs.cards();
-    out.stripHeight = fullScreen ? 0.0f : design::Metrics::stripFor(prefs.compactStrip(), prefs.sidebar());
-    out.captions = CaptionButtons::computeLayout(clientWidthDip, out.stripHeight > 0.0f ? out.stripHeight : 36.0f, showCardFrame);
+    const bool showCardFrame = out.hasSidebar && (fullScreen ? prefs.cardsInFullScreen() : prefs.cards());
+    const bool twoRowTopStrip = out.showsTopStrip && !fullScreen && !prefs.compactStrip() && prefs.addressLine();
+    out.stripHeight =
+        fullScreen ? 0.0f
+                   : (out.showsTopStrip ? design::Metrics::topStripHeightFor(prefs.compactStrip(), prefs.addressLine())
+                                        : design::Metrics::stripNormal);
+    const float capBandH = twoRowTopStrip ? design::Metrics::tabRowHeight
+                                          : (out.stripHeight > 0.0f ? out.stripHeight : 36.0f);
+    out.captions = CaptionButtons::computeLayout(clientWidthDip, capBandH, showCardFrame);
     out.captionExclusion = ChromeBox{
         out.captions.group.left, out.captions.group.top, out.captions.group.right, out.captions.group.bottom};
 
@@ -277,7 +283,7 @@ ChromeShellLayout TabChromeLayout::computeShell(float clientWidthDip,
     out.sidebarFrame = ChromeBox{colLeft, 0.0f, colRight, clientHeightDip};
 
     if (out.showsTopStrip) {
-        out.topStripFrame = ChromeBox{0.0f, 0.0f, out.captions.minimize.left - design::Metrics::tabGap, out.stripHeight};
+        out.topStripFrame = ChromeBox{0.0f, 0.0f, out.captions.minimize.left - design::Metrics::tabGap, capBandH};
     }
 
     if (out.hasSidebar && colW > 0.0f) {
@@ -285,31 +291,54 @@ ChromeShellLayout TabChromeLayout::computeShell(float clientWidthDip,
         const float helmW = design::Metrics::helmFor(helmCount);
         const float helmDoorsW = design::Metrics::helmDoorsFor(helmCount);
         const bool canFoldByWidth =
-            fullScreen || (colW - 20.0f - helmDoorsW - design::Metrics::foldDoorWidth >= design::Metrics::sideLightsLeast);
+            fullScreen || (colW - 20.0f - helmDoorsW - design::Metrics::foldDoorWidth >= 36.0f);
         out.foldButtonShown = prefs.foldButton() && canFoldByWidth;
         const float foldW = out.foldButtonShown ? design::Metrics::foldDoorWidth : 0.0f;
 
-        // Right-aligned sidebar avoids Windows Minimize/Maximize/Close buttons in the top band cleanly.
-        const float headerTop = (!fullScreen && out.rightSide && colRight > out.captionExclusion.left)
-                                    ? (out.captionExclusion.bottom + 4.0f)
-                                    : 8.0f;
-        const float headerH = 30.0f;
+        // Right-aligned sidebar avoids Windows Minimize/Maximize/Close buttons in the top band cleanly;
+        // left-aligned sidebar shares the 36 DIP top band so Logo/Fold/Helm align with CaptionButtons (`midY = 18`)
+        // and the sidebar body (`bodyTop = 36`) lines up flush with `pageCard` top edge.
+        const bool collidesWithCaption = (!fullScreen && out.rightSide && colRight > out.captionExclusion.left);
+        const float headerTop = collidesWithCaption ? (out.captionExclusion.bottom + 4.0f) : 5.0f;
+        const float headerH = 26.0f;
         out.sidebarHeaderFrame = ChromeBox{colLeft + 10.0f, headerTop, std::max(colLeft + 10.0f, colRight - 10.0f), headerTop + headerH};
 
+        if (!fullScreen && !out.rightSide) {
+            constexpr float logoW = 31.0f;
+            constexpr float logoH = 14.0f;
+            if (out.iconColumn) {
+                const float lx = colLeft + std::max(0.0f, (colW - logoW) * 0.5f);
+                const float ly = (design::Metrics::stripCompact - logoH) * 0.5f;
+                out.logoFrame = ChromeBox{lx, ly, lx + logoW, ly + logoH};
+            } else if (colW >= logoW + 20.0f) {
+                const float lx = out.sidebarHeaderFrame.left;
+                const float ly = headerTop + (headerH - logoH) * 0.5f;
+                out.logoFrame = ChromeBox{lx, ly, lx + logoW, ly + logoH};
+            }
+        }
+
+        const float controlsLeft =
+            !out.logoFrame.empty() && !out.iconColumn ? (out.logoFrame.right + 6.0f) : out.sidebarHeaderFrame.left;
+
         if (out.foldButtonShown) {
-            out.foldButtonFrame = ChromeBox{out.sidebarHeaderFrame.left, headerTop,
-                                            out.sidebarHeaderFrame.left + foldW, headerTop + headerH};
+            out.foldButtonFrame = ChromeBox{controlsLeft, headerTop,
+                                            std::min(out.sidebarHeaderFrame.right, controlsLeft + foldW),
+                                            headerTop + headerH};
         }
         if (helmCount > 0 && !out.iconColumn) {
-            out.helmFrame = ChromeBox{std::max(out.sidebarHeaderFrame.left + foldW, out.sidebarHeaderFrame.right - helmW),
+            const float helmMinLeft = out.foldButtonShown ? (out.foldButtonFrame.right + 4.0f) : controlsLeft;
+            out.helmFrame = ChromeBox{std::max(helmMinLeft, out.sidebarHeaderFrame.right - helmW),
                                       headerTop, out.sidebarHeaderFrame.right, headerTop + headerH};
         }
 
-        const int keptDoors = 1 + std::max(0, spacesCount) + (prefs.footPuzzle() ? 1 : 0) +
-                              1 + (prefs.usesSpaces() && !prefs.showsSpaceButtons() ? 1 : 0) +
-                              (prefs.showsProfileDoor(hasSeveralProfiles) ? 1 : 0);
+        const int keptDoors = (prefs.showsProfileDoor(hasSeveralProfiles) ? 1 : 0) +
+                              (prefs.usesSpaces() ? 1 : 0) +
+                              (prefs.footPuzzle() ? 1 : 0) +
+                              (!prefs.hidesBookmarksDoor() ? 1 : 0) +
+                              (prefs.showsSpaceButtons() ? std::max(0, spacesCount) : 0);
         const float keptW = std::max(0.0f, static_cast<float>(keptDoors) * design::Metrics::footButtonPitch - 2.0f);
-        const float beyondHelm = colW - 20.0f - foldW - helmW;
+        const float logoUsedW = (!out.logoFrame.empty() && !out.iconColumn) ? (out.logoFrame.width() + 6.0f) : 0.0f;
+        const float beyondHelm = colW - 20.0f - logoUsedW - foldW - helmW;
         const float slack = draggingWidth ? design::Metrics::doorsSlack : 0.0f;
         const bool enoughForDoors = beyondHelm >= (keptW - (previousDoorsUp ? slack : -slack));
         out.doorsUp = prefs.doorsUp() && prefs.sidebar() && !out.iconColumn && enoughForDoors;
@@ -320,17 +349,27 @@ ChromeShellLayout TabChromeLayout::computeShell(float clientWidthDip,
                                      ? 0
                                      : std::max(0, static_cast<int>(std::floor(freeForExt / design::Metrics::footButtonPitch)));
 
-        const float footH = design::Metrics::footBoxHeight;
+        const float footH = out.iconColumn
+                                ? std::max(design::Metrics::footBoxHeight,
+                                           static_cast<float>(keptDoors) * 26.0f +
+                                               static_cast<float>(std::max(0, keptDoors - 1)) * 2.0f)
+                                : design::Metrics::footBoxHeight;
         if (out.doorsUp) {
-            out.sideFootFrame = ChromeBox{out.sidebarHeaderFrame.left + foldW, headerTop,
-                                          std::max(out.sidebarHeaderFrame.left + foldW, out.helmFrame.left - 4.0f),
+            const float footStartLeft = out.foldButtonShown ? (out.foldButtonFrame.right + 4.0f) : controlsLeft;
+            out.sideFootFrame = ChromeBox{footStartLeft, headerTop,
+                                          std::max(footStartLeft, out.helmFrame.left - 4.0f),
                                           headerTop + headerH};
         } else {
             out.sideFootFrame = ChromeBox{colLeft + 10.0f, std::max(headerTop + headerH, clientHeightDip - footH - 8.0f),
                                           std::max(colLeft + 10.0f, colRight - 10.0f), clientHeightDip - 8.0f};
         }
 
-        const float bodyTop = headerTop + headerH + 6.0f;
+        const bool headerHasVisibleControls =
+            !out.logoFrame.empty() || out.foldButtonShown || out.doorsUp ||
+            (helmCount > 0 && !out.iconColumn && !prefs.toolbar());
+        const float bodyTop = (!fullScreen && !collidesWithCaption)
+                                  ? design::Metrics::stripCompact
+                                  : (headerHasVisibleControls ? (headerTop + headerH + 6.0f) : headerTop);
         const float bodyBottom = out.doorsUp ? (clientHeightDip - 8.0f) : (out.sideFootFrame.top - 6.0f);
         const float bodyH = std::max(0.0f, bodyBottom - bodyTop);
         const float playerH = (prefs.showsPlayer() && !out.iconColumn) ? 40.0f : 0.0f;
@@ -366,8 +405,12 @@ TabStripMetrics TabChromeLayout::computeTopStrip(float clientWidthDip,
                                                  bool hasSeveralProfiles,
                                                  float heldTabWidth) {
     TabStripMetrics m;
-    // Left window margin in Windows + right caption-button exclusion cleanly.
-    m.lightsExclusion = fullScreen ? 12.0f : 12.0f;
+    m.twoRow = !fullScreen && !prefs.compactStrip() && prefs.addressLine();
+    m.tabRowHeight = m.twoRow ? design::Metrics::tabRowHeight
+                              : design::Metrics::stripFor(prefs.compactStrip(), false);
+    // Left window margin in Windows (including leading Search Logomark) + right caption-button exclusion cleanly.
+    const float logoReserve = fullScreen ? 0.0f : (31.0f + 8.0f);
+    m.lightsExclusion = 12.0f + logoReserve;
     m.rightExclusion = fullScreen ? 12.0f : std::max(12.0f, clientWidthDip - captions.minimize.left + 8.0f);
 
     const bool showDot = prefs.usesSpaces() && !prefs.showsSpaceButtons();
@@ -376,25 +419,30 @@ TabStripMetrics TabChromeLayout::computeTopStrip(float clientWidthDip,
     const int doors = prefs.helmDoors();
     const bool navLeft = prefs.navigationLeft() && doors > 0;
     m.helmWidth = design::Metrics::helmFor(doors);
-    if (navLeft) {
-        m.farDoorsWidth = 0.0f;
+    float trailingDoors = 28.0f + (!prefs.hidesBookmarksDoor() ? 28.0f : 0.0f) +
+                          ((!prefs.hidesExtensionsDoor() && !prefs.toolbar()) ? 28.0f : 0.0f);
+    if (navLeft || m.twoRow) {
+        m.farDoorsWidth = m.twoRow ? 0.0f : trailingDoors;
     } else {
-        m.farDoorsWidth = (doors > 0) ? design::Metrics::helmDoorsFor(doors) : 0.0f;
+        m.farDoorsWidth = trailingDoors + ((doors > 0) ? design::Metrics::helmDoorsFor(doors) : 0.0f);
     }
     if (prefs.showsProfileDoor(hasSeveralProfiles)) {
         m.profileDoorWidth = design::Metrics::profileDoorWidth + design::Metrics::tabGap;
     }
     if (prefs.addressLine()) {
-        const float addrW = (prefs.addressWidth() == design::AddressWidth::Medium)
-                                ? design::Metrics::addressWidthMedium
-                                : design::Metrics::addressWidthSmall;
-        m.addressLineWidth = addrW + design::Metrics::addressAfter + design::Metrics::tabGap;
+        m.addressLineWidth = (prefs.addressWidth() == design::AddressWidth::Medium)
+                                 ? design::Metrics::addressWidthMedium
+                                 : design::Metrics::addressWidthSmall;
     }
 
-    const float leading = (navLeft ? (m.helmWidth - 8.0f + design::Metrics::tabGap) : 0.0f) +
-                          m.profileDoorWidth + m.addressLineWidth;
+    const float leading = m.twoRow
+                              ? 0.0f
+                              : ((navLeft ? (m.helmWidth - 8.0f + design::Metrics::tabGap) : 0.0f) +
+                                 m.profileDoorWidth +
+                                 (m.addressLineWidth > 0.0f ? (m.addressLineWidth + design::Metrics::addressAfter) : 0.0f));
+    const float dotReserve = m.twoRow ? 0.0f : m.spaceDotWidth;
     m.roomWidth = std::max(0.0f,
-                           clientWidthDip - m.lightsExclusion - m.rightExclusion - m.spaceDotWidth - leading -
+                           clientWidthDip - m.lightsExclusion - m.rightExclusion - dotReserve - leading -
                                12.0f - design::Metrics::plusWidth - design::Metrics::tabRowHold - m.farDoorsWidth -
                                3.0f * design::Metrics::tabGap);
 

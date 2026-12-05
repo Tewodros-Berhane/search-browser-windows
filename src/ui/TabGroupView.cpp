@@ -384,13 +384,186 @@ void drawSymbolDoor(ID2D1DeviceContext* ctx,
     design::RGBA fg = tint.has_value()
                           ? *tint
                           : (active ? design::Palette::ink.resolve(isDark)
-                                    : (hovered ? design::Palette::ink.resolve(isDark).withAlpha(0.7f)
-                                               : greys.muted.resolve(isDark)));
+                                    : (hovered ? design::Palette::ink.resolve(isDark).withAlpha(0.88f)
+                                               : design::Palette::ink.resolve(isDark).withAlpha(isDark ? 0.66f : 0.60f)));
     if (dimmed) {
-        fg = fg.withAlpha(fg.a * 0.5f);
+        fg = fg.withAlpha(fg.a * 0.48f);
     }
-    drawSingleLineText(ctx, dwrite, brush, glyphText, box, 11.5f, true, DWRITE_TEXT_ALIGNMENT_CENTER, toColor(fg),
+
+    auto makeRoundStroke = [&](ID2D1Factory* factory) -> Microsoft::WRL::ComPtr<ID2D1StrokeStyle> {
+        if (!factory) {
+            return {};
+        }
+        Microsoft::WRL::ComPtr<ID2D1StrokeStyle> style;
+        const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10.0f,
+            D2D1_DASH_STYLE_SOLID, 0.0f);
+        factory->CreateStrokeStyle(props, nullptr, 0, &style);
+        return style;
+    };
+
+    if (glyphText == L"‹" || glyphText == L"›" || glyphText == L"↻" || glyphText == L"✕" || glyphText == L"◧") {
+        Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+        ctx->GetFactory(&factory);
+        const auto roundStroke = makeRoundStroke(factory.Get());
+        brush->SetColor(toColor(fg));
+        const float cx = box.midX();
+        const float cy = box.midY();
+
+        if (glyphText == L"‹" || glyphText == L"›") {
+            const float dir = (glyphText == L"‹") ? -1.0f : 1.0f;
+            const float armY = 4.6f;
+            const float xTip = cx + dir * 2.5f;
+            const float xBack = cx - dir * 2.1f;
+            const float sw = 1.65f;
+            ctx->DrawLine(D2D1::Point2F(xBack, cy - armY), D2D1::Point2F(xTip, cy), brush, sw, roundStroke.Get());
+            ctx->DrawLine(D2D1::Point2F(xTip, cy), D2D1::Point2F(xBack, cy + armY), brush, sw, roundStroke.Get());
+            return;
+        }
+        if (glyphText == L"✕") {
+            const float arm = 4.2f;
+            const float sw = 1.65f;
+            ctx->DrawLine(D2D1::Point2F(cx - arm, cy - arm), D2D1::Point2F(cx + arm, cy + arm), brush, sw,
+                          roundStroke.Get());
+            ctx->DrawLine(D2D1::Point2F(cx + arm, cy - arm), D2D1::Point2F(cx - arm, cy + arm), brush, sw,
+                          roundStroke.Get());
+            return;
+        }
+        if (glyphText == L"◧") {
+            const float halfW = 6.5f;
+            const float halfH = 5.2f;
+            const float sw = 1.45f;
+            ctx->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH), 2.2f, 2.2f), brush, sw,
+                roundStroke.Get());
+            ctx->DrawLine(D2D1::Point2F(cx - 2.0f, cy - halfH), D2D1::Point2F(cx - 2.0f, cy + halfH), brush, sw,
+                          roundStroke.Get());
+            return;
+        }
+        if (glyphText == L"↻" && factory) {
+            constexpr float kPi = 3.1415926535f;
+            const float r = 5.4f;
+            const float sw = 1.65f;
+            const float a0 = 18.0f * kPi / 180.0f;
+            const float a1 = -48.0f * kPi / 180.0f;
+            const D2D1_POINT_2F pStart{cx + r * std::cos(a0), cy + r * std::sin(a0)};
+            const D2D1_POINT_2F pEnd{cx + r * std::cos(a1), cy + r * std::sin(a1)};
+            Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(factory->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+                sink->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(pEnd, D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                              D2D1_ARC_SIZE_LARGE));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                ctx->DrawGeometry(geo.Get(), brush, sw, roundStroke.Get());
+            }
+            const float tx = -std::sin(a1);
+            const float ty = std::cos(a1);
+            const float barbLen = 3.4f;
+            auto drawBarb = [&](float rotDeg) {
+                const float rad = rotDeg * kPi / 180.0f;
+                const float cs = std::cos(rad);
+                const float sn = std::sin(rad);
+                const float bx = (-tx * cs + ty * sn) * barbLen;
+                const float by = (-tx * sn - ty * cs) * barbLen;
+                ctx->DrawLine(pEnd, D2D1::Point2F(pEnd.x + bx, pEnd.y + by), brush, sw, roundStroke.Get());
+            };
+            drawBarb(46.0f);
+            drawBarb(-46.0f);
+            return;
+        }
+    }
+
+    drawSingleLineText(ctx, dwrite, brush, glyphText, box, 12.0f, true, DWRITE_TEXT_ALIGNMENT_CENTER, toColor(fg),
                        false);
+}
+
+void drawLogomark(ID2D1DeviceContext* ctx,
+                  ID2D1SolidColorBrush* brush,
+                  const ChromeBox& box,
+                  bool hovered,
+                  bool isDark) {
+    if (!ctx || !brush || box.empty()) {
+        return;
+    }
+    const auto fit = design::Logomark::aspectFit(box.left, box.top, box.width(), box.height());
+    if (fit.scale <= 0.0f) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    ctx->GetFactory(&factory);
+    if (!factory) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(factory->CreatePathGeometry(&geo)) || FAILED(geo->Open(&sink))) {
+        return;
+    }
+    sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    auto mapPt = [&](float x, float y) -> D2D1_POINT_2F {
+        return D2D1::Point2F(fit.offsetX + x * fit.scale, fit.offsetY + y * fit.scale);
+    };
+    D2D1_POINT_2F cur{0.0f, 0.0f};
+    bool inFigure = false;
+    for (const auto& cmd : design::Logomark::commands()) {
+        switch (cmd.op) {
+        case 'M':
+            if (cmd.numbers.size() >= 2) {
+                if (inFigure) {
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                cur = mapPt(cmd.numbers[0], cmd.numbers[1]);
+                sink->BeginFigure(cur, D2D1_FIGURE_BEGIN_FILLED);
+                inFigure = true;
+            }
+            break;
+        case 'L':
+            if (inFigure && cmd.numbers.size() >= 2) {
+                cur = mapPt(cmd.numbers[0], cmd.numbers[1]);
+                sink->AddLine(cur);
+            }
+            break;
+        case 'H':
+            if (inFigure && !cmd.numbers.empty()) {
+                cur.x = fit.offsetX + cmd.numbers[0] * fit.scale;
+                sink->AddLine(cur);
+            }
+            break;
+        case 'V':
+            if (inFigure && !cmd.numbers.empty()) {
+                cur.y = fit.offsetY + cmd.numbers[0] * fit.scale;
+                sink->AddLine(cur);
+            }
+            break;
+        case 'C':
+            if (inFigure && cmd.numbers.size() >= 6) {
+                const D2D1_POINT_2F p1 = mapPt(cmd.numbers[0], cmd.numbers[1]);
+                const D2D1_POINT_2F p2 = mapPt(cmd.numbers[2], cmd.numbers[3]);
+                cur = mapPt(cmd.numbers[4], cmd.numbers[5]);
+                sink->AddBezier(D2D1::BezierSegment(p1, p2, cur));
+            }
+            break;
+        case 'Z':
+            if (inFigure) {
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                inFigure = false;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    if (inFigure) {
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+    if (FAILED(sink->Close())) {
+        return;
+    }
+    const design::RGBA col = design::Palette::ink.resolve(isDark).withAlpha(hovered ? 0.94f : 0.78f);
+    brush->SetColor(toColor(col));
+    ctx->FillGeometry(geo.Get(), brush);
 }
 
 std::string firstUpperLetter(std::string_view name) {

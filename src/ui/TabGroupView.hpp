@@ -145,6 +145,12 @@ void drawSymbolDoor(ID2D1DeviceContext* ctx,
                     bool isFrameSurface,
                     float radius = 8.0f);
 
+void drawLogomark(ID2D1DeviceContext* ctx,
+                  ID2D1SolidColorBrush* brush,
+                  const ChromeBox& box,
+                  bool hovered,
+                  bool isDark);
+
 std::string firstUpperLetter(std::string_view name);
 
 /// SideBookmarks suppresses its bottom divider when KeepLine immediately follows it (`SideDividerTests` parity).

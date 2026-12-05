@@ -77,15 +77,18 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
     }
 
     out.isDark = snap.isDark;
-    const bool showCardFrame = snap.fullScreen ? prefs.cardsInFullScreen() : prefs.cards();
-    out.isFrameSurface = !prefs.glass() && showCardFrame;
-    out.stripHeight = design::Metrics::stripFor(prefs.compactStrip(), false);
-    const float capH = out.stripHeight;
-    out.captions = CaptionButtons::computeLayout(clientWidthDip, capH, showCardFrame);
+    const bool showCardFrame = false; // Top-strip windows always render flat ground (`MainWindow::effectiveAsCards`).
+    const bool isGlassy = !snap.fullScreen && prefs.glass();
+    out.isFrameSurface = !isGlassy && showCardFrame;
+    out.twoRow = !snap.fullScreen && !prefs.compactStrip() && prefs.addressLine();
+    out.tabRowHeight = out.twoRow ? design::Metrics::tabRowHeight
+                                  : design::Metrics::stripFor(prefs.compactStrip(), false);
+    out.stripHeight = out.twoRow ? design::Metrics::stripTwoRow : out.tabRowHeight;
+    out.captions = CaptionButtons::computeLayout(clientWidthDip, out.tabRowHeight, showCardFrame);
     const float usableRight = std::max(0.0f, out.captions.minimize.left - 8.0f);
     out.stripRect = ChromeBox{0.0f, 0.0f, clientWidthDip, out.stripHeight};
     out.pointerNearbyStrip =
-        (lastHoverY_ >= 0.0f && lastHoverY_ <= out.stripHeight && lastHoverX_ >= 0.0f && lastHoverX_ <= usableRight);
+        (lastHoverY_ >= 0.0f && lastHoverY_ <= out.tabRowHeight && lastHoverX_ >= 0.0f && lastHoverX_ <= usableRight);
 
     auto pushHit = [&](HitKind kind, const ChromeBox& r, uint64_t tabId = 0, std::string_view itemId = {}) {
         if (!r.empty()) {
@@ -121,22 +124,30 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
                                                    snap.hasSeveralProfiles,
                                                    heldW);
 
-    const float bandTop = (out.stripHeight - bandHeightDip) * 0.5f;
+    const float bandTop = (out.tabRowHeight - bandHeightDip) * 0.5f;
     const float pillTop = bandTop + (bandHeightDip - pillHeightDip) * 0.5f;
     const float pillBottom = pillTop + pillHeightDip;
     const float doorSz = 26.0f;
     const float doorTop = bandTop + (bandHeightDip - doorSz) * 0.5f;
 
-    float leftX = snap.fullScreen ? design::FoldMetrics::topStrip : 10.0f;
+    float leftX = snap.fullScreen ? design::FoldMetrics::topStrip : 12.0f;
+    if (!snap.fullScreen) {
+        const float logoH = 14.0f;
+        const float logoW = 31.0f;
+        const float logoTop = bandTop + (bandHeightDip - logoH) * 0.5f;
+        out.logoRect = ChromeBox{leftX, logoTop, leftX + logoW, logoTop + logoH};
+        pushHit(HitKind::LogoHome, out.logoRect);
+        leftX += logoW + 8.0f;
+    }
 
-    auto layoutHelmDoors = [&](float& x, bool reverseFromRight) {
+    auto layoutHelmDoorsAt = [&](float& x, bool reverseFromRight, float dTop) {
         auto placeDoor = [&](HitKind kind, std::wstring_view /*glyph*/, ChromeBox& slot) {
             if (reverseFromRight) {
                 x -= doorSz;
-                slot = ChromeBox{x, doorTop, x + doorSz, doorTop + doorSz};
+                slot = ChromeBox{x, dTop, x + doorSz, dTop + doorSz};
                 x -= 2.0f;
             } else {
-                slot = ChromeBox{x, doorTop, x + doorSz, doorTop + doorSz};
+                slot = ChromeBox{x, dTop, x + doorSz, dTop + doorSz};
                 x += doorSz + 2.0f;
             }
             pushHit(kind, slot);
@@ -152,67 +163,148 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
         }
     };
 
-    // 1. Leading controls (`Helm` if `navigationLeft`, `ProfileBadge`, `AddressLine`, `SpaceDot`)
-    if (prefs.navigationLeft() && !prefs.toolbar()) {
-        layoutHelmDoors(leftX, false);
-        leftX += 4.0f;
-    }
-    if (out.metrics.profileDoorWidth > 0.0f) {
-        out.profileRect = ChromeBox{leftX, doorTop, leftX + doorSz, doorTop + doorSz};
-        pushHit(HitKind::ProfileDoor, out.profileRect, 0, "profile");
-        leftX += doorSz + 4.0f;
-    }
-    if (out.metrics.addressLineWidth > 0.0f) {
-        out.addressBarRect = ChromeBox{leftX, pillTop, leftX + out.metrics.addressLineWidth, pillBottom};
+    float rightX = usableRight;
+    if (out.twoRow) {
+        // Two-row classic desktop browser bar:
+        // Row 1 (`0..tabRowHeight`): Top-left Logo + Tab Run + `+` New Tab + right Windows CaptionButtons.
+        // Row 2 (`tabRowHeight..stripHeight`): Left Navigation (`‹ › ↻`) + Wide Center Address Bar + Right Utilities (`🔖 ⬇ 🧩 ◧`).
+        out.navRowRect = ChromeBox{0.0f, out.tabRowHeight, clientWidthDip, out.stripHeight};
+        const float navMidY = out.navRowRect.midY();
+        const float navDoorTop = navMidY - doorSz * 0.5f;
+        const float navPillTop = navMidY - pillHeightDip * 0.5f;
+        const float navPillBottom = navPillTop + pillHeightDip;
+
+        float navX = 10.0f;
+        layoutHelmDoorsAt(navX, false, navDoorTop);
+        navX += 4.0f;
+        if (out.metrics.profileDoorWidth > 0.0f) {
+            out.profileRect = ChromeBox{navX, navDoorTop, navX + doorSz, navDoorTop + doorSz};
+            pushHit(HitKind::ProfileDoor, out.profileRect, 0, "profile");
+            navX += doorSz + 4.0f;
+        }
+        if (out.metrics.spaceDotWidth > 0.0f) {
+            out.spaceDotRect = ChromeBox{navX, navDoorTop, navX + doorSz, navDoorTop + doorSz};
+            pushHit(HitKind::SpaceDot, out.spaceDotRect, 0, "space-dot");
+            navX += doorSz + 4.0f;
+        }
+
+        float navR = std::max(navX + 120.0f, clientWidthDip - 10.0f);
+        if (prefs.showsSpaceButtons()) {
+            for (size_t i = snap.spaces.size(); i-- > 0;) {
+                navR -= doorSz;
+                ChromeBox box{navR, navDoorTop, navR + doorSz, navDoorTop + doorSz};
+                pushHit(HitKind::SpaceButton, box, 0, snap.spaces[i].id);
+                out.spaceButtonRects.push_back(box);
+                out.spaceItems.push_back(snap.spaces[i]);
+                navR -= 2.0f;
+            }
+        }
+        navR -= doorSz;
+        out.foldDoorRect = ChromeBox{navR, navDoorTop, navR + doorSz, navDoorTop + doorSz};
+        pushHit(HitKind::FoldDoor, out.foldDoorRect, 0, "sidebar-toggle");
+        navR -= 2.0f;
+        if (!prefs.hidesExtensionsDoor() && !prefs.toolbar()) {
+            navR -= doorSz;
+            out.extensionsRect = ChromeBox{navR, navDoorTop, navR + doorSz, navDoorTop + doorSz};
+            pushHit(HitKind::ExtensionsDoor, out.extensionsRect, 0, "extensions");
+            navR -= 2.0f;
+        }
+        if (snap.showFetchDoor) {
+            navR -= doorSz;
+            out.downloadsRect = ChromeBox{navR, navDoorTop, navR + doorSz, navDoorTop + doorSz};
+            pushHit(HitKind::DownloadsDoor, out.downloadsRect, 0, "downloads");
+            navR -= 2.0f;
+        }
+        if (!prefs.hidesBookmarksDoor()) {
+            navR -= doorSz;
+            out.bookmarksRect = ChromeBox{navR, navDoorTop, navR + doorSz, navDoorTop + doorSz};
+            pushHit(HitKind::BookmarksDoor, out.bookmarksRect, 0, "bookmarks");
+            navR -= 2.0f;
+        }
+
+        const float addrL = navX + 4.0f;
+        const float addrR = std::max(addrL + 80.0f, navR - 6.0f);
+        out.addressBarRect = ChromeBox{addrL, navPillTop, addrR, navPillBottom};
         out.siteCardRect = ChromeBox{std::max(out.addressBarRect.left, out.addressBarRect.right - 24.0f),
-                                     pillTop + 3.0f, out.addressBarRect.right - 2.0f, pillBottom - 3.0f};
+                                     navPillTop + 2.0f, out.addressBarRect.right - 2.0f, navPillBottom - 2.0f};
         pushHit(HitKind::AddressBar, out.addressBarRect);
         pushHit(HitKind::SiteCardButton, out.siteCardRect);
-        leftX += out.metrics.addressLineWidth + design::Metrics::addressAfter;
-    }
-    if (out.metrics.spaceDotWidth > 0.0f) {
-        out.spaceDotRect = ChromeBox{leftX, doorTop, leftX + doorSz, doorTop + doorSz};
-        pushHit(HitKind::SpaceDot, out.spaceDotRect, 0, "space-dot");
-        leftX += doorSz + 4.0f;
-    }
+    } else {
+        // 1. Single-row compact leading controls (`Helm` if `navigationLeft`, `ProfileBadge`, `AddressLine`, `SpaceDot`)
+        if (prefs.navigationLeft() && !prefs.toolbar()) {
+            layoutHelmDoorsAt(leftX, false, doorTop);
+            leftX += 4.0f;
+        }
+        if (out.metrics.profileDoorWidth > 0.0f) {
+            out.profileRect = ChromeBox{leftX, doorTop, leftX + doorSz, doorTop + doorSz};
+            pushHit(HitKind::ProfileDoor, out.profileRect, 0, "profile");
+            leftX += doorSz + 4.0f;
+        }
+        if (out.metrics.addressLineWidth > 0.0f) {
+            out.addressBarRect = ChromeBox{leftX, pillTop, leftX + out.metrics.addressLineWidth, pillBottom};
+            out.siteCardRect = ChromeBox{std::max(out.addressBarRect.left, out.addressBarRect.right - 24.0f),
+                                         pillTop + 3.0f, out.addressBarRect.right - 2.0f, pillBottom - 3.0f};
+            pushHit(HitKind::AddressBar, out.addressBarRect);
+            pushHit(HitKind::SiteCardButton, out.siteCardRect);
+            leftX += out.metrics.addressLineWidth + design::Metrics::addressAfter;
+        }
+        if (out.metrics.spaceDotWidth > 0.0f) {
+            out.spaceDotRect = ChromeBox{leftX, doorTop, leftX + doorSz, doorTop + doorSz};
+            pushHit(HitKind::SpaceDot, out.spaceDotRect, 0, "space-dot");
+            leftX += doorSz + 4.0f;
+        }
 
-    // 2. Far-end doors laid out leftward from caption-button exclusion boundary
-    float rightX = usableRight;
-    if (prefs.showsSpaceButtons()) {
-        for (size_t i = snap.spaces.size(); i-- > 0;) {
+        // 2. Single-row far-end doors laid out leftward from caption-button exclusion boundary
+        rightX -= doorSz;
+        out.foldDoorRect = ChromeBox{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
+        pushHit(HitKind::FoldDoor, out.foldDoorRect, 0, "sidebar-toggle");
+        rightX -= 2.0f;
+        if (prefs.showsSpaceButtons()) {
+            for (size_t i = snap.spaces.size(); i-- > 0;) {
+                rightX -= doorSz;
+                ChromeBox box{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
+                pushHit(HitKind::SpaceButton, box, 0, snap.spaces[i].id);
+                out.spaceButtonRects.push_back(box);
+                out.spaceItems.push_back(snap.spaces[i]);
+                rightX -= 2.0f;
+            }
+        }
+        if (!prefs.hidesBookmarksDoor()) {
             rightX -= doorSz;
-            ChromeBox box{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
-            pushHit(HitKind::SpaceButton, box, 0, snap.spaces[i].id);
-            out.spaceButtonRects.push_back(box);
-            out.spaceItems.push_back(snap.spaces[i]);
+            out.bookmarksRect = ChromeBox{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
+            pushHit(HitKind::BookmarksDoor, out.bookmarksRect, 0, "bookmarks");
+            rightX -= 2.0f;
+        }
+        if (!prefs.navigationLeft() && !prefs.toolbar()) {
+            layoutHelmDoorsAt(rightX, true, doorTop);
+        }
+        if (!prefs.hidesExtensionsDoor() && !prefs.toolbar()) {
+            rightX -= doorSz;
+            out.extensionsRect = ChromeBox{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
+            pushHit(HitKind::ExtensionsDoor, out.extensionsRect, 0, "extensions");
+            rightX -= 2.0f;
+        }
+        if (snap.showFetchDoor) {
+            rightX -= doorSz;
+            out.downloadsRect = ChromeBox{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
+            pushHit(HitKind::DownloadsDoor, out.downloadsRect, 0, "downloads");
             rightX -= 2.0f;
         }
     }
-    if (!prefs.hidesBookmarksDoor()) {
-        rightX -= doorSz;
-        out.bookmarksRect = ChromeBox{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
-        pushHit(HitKind::BookmarksDoor, out.bookmarksRect, 0, "bookmarks");
-        rightX -= 2.0f;
-    }
-    if (!prefs.navigationLeft() && !prefs.toolbar()) {
-        layoutHelmDoors(rightX, true);
-    }
-    if (!prefs.hidesExtensionsDoor() && !prefs.toolbar()) {
-        rightX -= doorSz;
-        out.extensionsRect = ChromeBox{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
-        pushHit(HitKind::ExtensionsDoor, out.extensionsRect, 0, "extensions");
-        rightX -= 2.0f;
-    }
-    if (snap.showFetchDoor) {
-        rightX -= doorSz;
-        out.downloadsRect = ChromeBox{rightX, doorTop, rightX + doorSz, doorTop + doorSz};
-        pushHit(HitKind::DownloadsDoor, out.downloadsRect, 0, "downloads");
-        rightX -= 2.0f;
-    }
 
     // 3. Scrollable Tab Run Viewport (`leftX` .. `rightX - plusReserve`)
-    const float plusReserve = plusWidthDip + 4.0f;
+    const float plusReserve = plusWidthDip + 8.0f;
     out.scrollViewportRect = ChromeBox{leftX, bandTop, std::max(leftX, rightX - plusReserve), bandTop + bandHeightDip};
+    auto pushViewportHit = [&](HitKind kind, const ChromeBox& r, uint64_t tabId = 0, std::string_view itemId = {}) {
+        if (r.empty() || out.scrollViewportRect.empty()) {
+            return;
+        }
+        const ChromeBox clipped{std::max(r.left, out.scrollViewportRect.left), r.top,
+                                std::min(r.right, out.scrollViewportRect.right), r.bottom};
+        if (!clipped.empty()) {
+            pushHit(kind, clipped, tabId, itemId);
+        }
+    };
     float runX = leftX - scrollX_;
 
     // 3a. Pinned Strip Tabs + PinLine
@@ -229,9 +321,9 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
             pill.speakerRect = ChromeBox{pill.rect.right - 10.0f, pill.rect.bottom - 10.0f,
                                          pill.rect.right + 3.0f, pill.rect.bottom + 3.0f};
         }
-        pushHit(HitKind::PinnedTab, pill.rect, pt.tabId, pt.chromeId);
+        pushViewportHit(HitKind::PinnedTab, pill.rect, pt.tabId, pt.chromeId);
         if (!pill.speakerRect.empty()) {
-            pushHit(HitKind::PinnedSpeaker, pill.speakerRect, pt.tabId, pt.chromeId);
+            pushViewportHit(HitKind::PinnedSpeaker, pill.speakerRect, pt.tabId, pt.chromeId);
         }
         out.pinnedPills.push_back(std::move(pill));
         runX += design::Metrics::pinWidth + design::Metrics::tabGap;
@@ -255,6 +347,8 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
     }
 
     const float room = std::max(0.0f, out.scrollViewportRect.width());
+    out.loosePills.reserve(snap.looseAndGroupedTabs.size());
+    out.hits.reserve(snap.looseAndGroupedTabs.size() + snap.tabGroups.size() + 24);
     auto emitLoosePill = [&](const SidebarTabItem& t, float& xPos, bool inOpenGroup, bool firstPiece, bool lastPiece,
                              std::optional<int> groupColour) {
         const bool isEditing = (editingTabId_ == t.tabId);
@@ -304,12 +398,15 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
             out.groupBandLast.push_back(lastPiece);
         }
 
-        pushHit(HitKind::TabPill, pill.rect, t.tabId, t.chromeId);
-        if (!pill.speakerRect.empty()) {
-            pushHit(HitKind::TabSpeakerButton, pill.speakerRect, t.tabId, t.chromeId);
-        }
-        if (!pill.closeRect.empty()) {
-            pushHit(HitKind::TabCloseButton, pill.closeRect, t.tabId, t.chromeId);
+        if (pill.rect.right >= out.scrollViewportRect.left - 36.0f &&
+            pill.rect.left <= out.scrollViewportRect.right + 36.0f) {
+            pushViewportHit(HitKind::TabPill, pill.rect, t.tabId, t.chromeId);
+            if (!pill.speakerRect.empty()) {
+                pushViewportHit(HitKind::TabSpeakerButton, pill.speakerRect, t.tabId, t.chromeId);
+            }
+            if (!pill.closeRect.empty()) {
+                pushViewportHit(HitKind::TabCloseButton, pill.closeRect, t.tabId, t.chromeId);
+            }
         }
         out.loosePills.push_back(std::move(pill));
         xPos += w + design::Metrics::tabGap;
@@ -327,7 +424,7 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
         gvi.headingRect = hRect;
         gvi.isHovered = (hoveredTarget_.kind == HitKind::GroupHeading && hoveredTarget_.itemId == g.id);
         gvi.editingName = (editingGroupId_ == g.id);
-        pushHit(HitKind::GroupHeading, hRect, 0, g.id);
+        pushViewportHit(HitKind::GroupHeading, hRect, 0, g.id);
         out.groupHeadings.push_back(std::move(gvi));
 
         const bool hasMembers = (members && !members->empty() && !g.collapsed);
@@ -367,7 +464,8 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
     out.scrollOffset = scrollX_;
 
     // Trailing `+` New Tab button anchored right after visible tabs (clamped inside usable strip width)
-    const float plusX = std::min(out.scrollViewportRect.right + 2.0f, runX + 2.0f);
+    const float maxPlusLeft = std::max(out.scrollViewportRect.left, rightX - plusWidthDip - 2.0f);
+    const float plusX = std::clamp(runX + 4.0f, out.scrollViewportRect.left, maxPlusLeft);
     out.plusButtonRect = ChromeBox{plusX, pillTop, plusX + plusWidthDip, pillBottom};
     pushHit(HitKind::NewTabPlus, out.plusButtonRect);
 
@@ -399,13 +497,27 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
         layout.isFrameSurface ? design::Palette::frame.resolve(isDark) : design::Palette::ground.resolve(isDark);
     const float strokePx = 1.0f / std::max(1.0f, dpiScale);
 
-    // 1. Strip Surface & Bottom Hairline when unframed
-    if (!prefs.glass()) {
-        brush->SetColor(TabChromeDraw::toColor(groundCol));
-        ctx->FillRectangle(TabChromeDraw::toD2D(layout.stripRect), brush.Get());
+    // 1. Strip Surface (Row 1 Tab Bar + Row 2 Navigation Toolbar when twoRow) & Hairlines
+    if (snap.fullScreen || !prefs.glass()) {
+        if (layout.twoRow) {
+            brush->SetColor(TabChromeDraw::toColor(design::Palette::frame.resolve(isDark)));
+            ctx->FillRectangle(D2D1::RectF(layout.stripRect.left, layout.stripRect.top, layout.stripRect.right,
+                                           layout.tabRowHeight),
+                               brush.Get());
+            brush->SetColor(TabChromeDraw::toColor(design::Palette::ground.resolve(isDark)));
+            ctx->FillRectangle(TabChromeDraw::toD2D(layout.navRowRect), brush.Get());
+        } else {
+            brush->SetColor(TabChromeDraw::toColor(groundCol));
+            ctx->FillRectangle(TabChromeDraw::toD2D(layout.stripRect), brush.Get());
+        }
     }
     if (!layout.isFrameSurface) {
         brush->SetColor(TabChromeDraw::toColor(design::Palette::hairline.resolve(isDark)));
+        if (layout.twoRow) {
+            ctx->FillRectangle(D2D1::RectF(layout.stripRect.left, layout.tabRowHeight - strokePx,
+                                           layout.stripRect.right, layout.tabRowHeight),
+                               brush.Get());
+        }
         ctx->FillRectangle(D2D1::RectF(layout.stripRect.left, layout.stripRect.bottom - strokePx,
                                        layout.stripRect.right, layout.stripRect.bottom),
                            brush.Get());
@@ -420,16 +532,41 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                                       layout.isFrameSurface);
     };
 
+    if (!layout.logoRect.empty()) {
+        TabChromeDraw::drawLogomark(ctx, brush.Get(), layout.logoRect, hoveredTarget_.kind == HitKind::LogoHome, isDark);
+    }
     drawDoor(layout.helmBackRect, HitKind::HelmBack, L"‹", false, !snap.canGoBack);
     drawDoor(layout.helmForwardRect, HitKind::HelmForward, L"›", false, !snap.canGoForward);
     drawDoor(layout.helmReloadRect, HitKind::HelmReload, snap.anyLoading ? L"✕" : L"↻", false, false);
     drawDoor(layout.profileRect, HitKind::ProfileDoor, L"👤", false, false, std::nullopt, "profile");
-    drawDoor(layout.spaceDotRect, HitKind::SpaceDot, L"●", true, false, std::nullopt, "space-dot");
+    if (!layout.spaceDotRect.empty()) {
+        std::wstring dotGlyph = L"●";
+        std::optional<design::RGBA> dotTint;
+        for (const auto& sp : snap.spaces) {
+            if (sp.active) {
+                dotGlyph = sp.glyph;
+                if (sp.colourIndex.has_value()) {
+                    dotTint = TabChromeDraw::spaceAccentColor(*sp.colourIndex, isDark);
+                }
+                break;
+            }
+        }
+        drawDoor(layout.spaceDotRect, HitKind::SpaceDot, dotGlyph, true, false, dotTint, "space-dot");
+    }
 
     if (!layout.addressBarRect.empty()) {
+        const float addrRadius = layout.twoRow ? 10.0f : 9.0f;
+        const auto addrRectD2D = D2D1::RoundedRect(TabChromeDraw::toD2D(layout.addressBarRect), addrRadius, addrRadius);
         brush->SetColor(TabChromeDraw::toColor(greys.hover.resolve(isDark)));
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(layout.addressBarRect), 9.0f, 9.0f),
-                                  brush.Get());
+        ctx->FillRoundedRectangle(addrRectD2D, brush.Get());
+        if (layout.twoRow) {
+            const bool addrHov = (hoveredTarget_.kind == HitKind::AddressBar ||
+                                  hoveredTarget_.kind == HitKind::SiteCardButton);
+            brush->SetColor(TabChromeDraw::toColor(
+                addrHov ? design::Palette::muted.resolve(isDark).withAlpha(0.45f)
+                        : design::Palette::hairline.resolve(isDark)));
+            ctx->DrawRoundedRectangle(addrRectD2D, brush.Get(), strokePx);
+        }
         std::string shown = "Search or enter address";
         bool hasUrl = false;
         for (const auto& t : snap.looseAndGroupedTabs) {
@@ -437,6 +574,15 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                 shown = TabChromeDraw::formatAtRestText(t.url);
                 hasUrl = true;
                 break;
+            }
+        }
+        if (!hasUrl) {
+            for (const auto& t : snap.pinnedTabs) {
+                if (t.active && !t.url.empty()) {
+                    shown = TabChromeDraw::formatAtRestText(t.url);
+                    hasUrl = true;
+                    break;
+                }
             }
         }
         const ChromeBox textRect{layout.addressBarRect.left + 10.0f, layout.addressBarRect.top,
@@ -453,6 +599,7 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
     drawDoor(layout.extensionsRect, HitKind::ExtensionsDoor, L"🧩", false, false, std::nullopt, "extensions");
     drawDoor(layout.bookmarksRect, HitKind::BookmarksDoor, L"🔖", snap.hasBookmarksBelow, false, std::nullopt,
              "bookmarks");
+    drawDoor(layout.foldDoorRect, HitKind::FoldDoor, L"◧", false, false, std::nullopt, "sidebar-toggle");
     for (size_t i = 0; i < layout.spaceButtonRects.size() && i < layout.spaceItems.size(); ++i) {
         std::optional<design::RGBA> tint;
         if (layout.spaceItems[i].colourIndex.has_value()) {
@@ -464,7 +611,9 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
 
     // 3. Clipped Tab Run (GroupBands -> LensMotion -> Pins/PinLine -> GroupHeadings -> Loose Pills)
     if (!layout.scrollViewportRect.empty()) {
-        ctx->PushAxisAlignedClip(TabChromeDraw::toD2D(layout.scrollViewportRect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        const D2D1_RECT_F runClip = D2D1::RectF(layout.scrollViewportRect.left, layout.scrollViewportRect.top - 3.0f,
+                                                layout.scrollViewportRect.right, layout.scrollViewportRect.bottom + 3.0f);
+        ctx->PushAxisAlignedClip(runClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         for (size_t i = 0; i < layout.groupBandPieces.size(); ++i) {
             TabGroupView::renderHorizontalBand(ctx, brush.Get(), layout.groupBandPieces[i],
@@ -579,7 +728,11 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                                              ? design::Palette::ink.resolve(isDark).withAlpha(
                                                    prefs.highContrastText() ? 1.0f : 0.7f)
                                              : greys.muted.resolve(isDark));
-                    TabChromeDraw::drawSingleLineText(ctx, dwrite, brush.Get(), textkit::utf8ToWide(lp.tab.label),
+                    const std::string displayTitle =
+                        (lp.tab.active && !lp.hovered && prefs.showsAddress() && !lp.tab.url.empty())
+                            ? TabChromeDraw::formatAtRestText(lp.tab.url)
+                            : lp.tab.label;
+                    TabChromeDraw::drawSingleLineText(ctx, dwrite, brush.Get(), textkit::utf8ToWide(displayTitle),
                                                       lp.textRect, 12.5f, false, DWRITE_TEXT_ALIGNMENT_LEADING,
                                                       TabChromeDraw::toColor(textCol));
                 }
@@ -604,8 +757,8 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
         ctx->PopAxisAlignedClip();
     }
 
-    // 4. Trailing `+` New Tab reveal when pointer nearby (`TabBar.swift` parity)
-    if (layout.pointerNearbyStrip && !layout.plusButtonRect.empty()) {
+    // 4. Trailing `+` New Tab button (always visible in twoRow desktop mode; hover reveal in single-row compact mode)
+    if ((layout.twoRow || layout.pointerNearbyStrip) && !layout.plusButtonRect.empty()) {
         drawDoor(layout.plusButtonRect, HitKind::NewTabPlus, L"+", false, false);
     }
 }
@@ -696,6 +849,7 @@ bool TabStripView::onMouseMove(float xDip, float yDip, bool leftMouseDown) {
     lastHoverY_ = yDip;
     if (leftMouseDown && isStripTabHit(pressedTarget_.kind) && !draggingTab_) {
         if (std::hypot(xDip - dragStartX_, yDip - dragStartY_) >= dragThresholdDip) {
+            if (isEditing()) cancelEdit();
             draggingTab_ = true;
             draggedTabId_ = pressedTarget_.tabId;
         }
@@ -750,13 +904,14 @@ bool TabStripView::onLeftDown(float xDip, float yDip, bool doubleClick, bool shi
                 givePressRemainingSec_ = SidebarView::giveReleaseSec;
             }
             if (callbacks_.onSelectTab) callbacks_.onSelectTab(hit.tabId);
-        } else if (hit.kind == HitKind::TabPill && !doubleClick) {
-            beginRenameTab(hit.tabId, curLabel);
         }
         return true;
     }
 
     switch (hit.kind) {
+    case HitKind::LogoHome:
+        if (callbacks_.onLogoHome) callbacks_.onLogoHome();
+        return true;
     case HitKind::HelmBack:
         if (callbacks_.onBack) callbacks_.onBack();
         return true;
@@ -793,6 +948,9 @@ bool TabStripView::onLeftDown(float xDip, float yDip, bool doubleClick, bool shi
         return true;
     case HitKind::ExtensionsDoor:
         if (callbacks_.onExtensionsDoor) callbacks_.onExtensionsDoor();
+        return true;
+    case HitKind::FoldDoor:
+        if (callbacks_.onToggleSidebar) callbacks_.onToggleSidebar();
         return true;
     case HitKind::DragStrip:
         if (doubleClick && callbacks_.onNewTab) {
@@ -853,6 +1011,12 @@ void TabStripView::clearHover() noexcept {
     hoveredTarget_ = HitTarget{};
     lastHoverX_ = -1.0f;
     lastHoverY_ = -1.0f;
+}
+
+void TabStripView::cancelInteractions() noexcept {
+    pressedTarget_ = HitTarget{};
+    draggingTab_ = false;
+    draggedTabId_ = 0;
 }
 
 bool TabStripView::tick(double dtSeconds, const motion::MotionPolicy& policy) {

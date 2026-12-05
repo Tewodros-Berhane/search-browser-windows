@@ -54,6 +54,7 @@ public:
 
     enum class HitKind {
         None,
+        LogoHome,
         HelmBack,
         HelmForward,
         HelmReload,
@@ -72,6 +73,7 @@ public:
         ExtensionsDoor,
         BookmarksDoor,
         SpaceButton,
+        FoldDoor,
         DragStrip,
     };
 
@@ -99,7 +101,9 @@ public:
         bool visible = false;
         bool isDark = false;
         bool isFrameSurface = false;
+        bool twoRow = false;
         float stripHeight = 0.0f;
+        float tabRowHeight = 0.0f;
         CaptionLayout captions;
         TabStripMetrics metrics;
         bool pointerNearbyStrip = false;
@@ -107,7 +111,9 @@ public:
         float scrollOffset = 0.0f;
 
         ChromeBox stripRect;
+        ChromeBox navRowRect;
         ChromeBox scrollViewportRect;
+        ChromeBox logoRect;
         ChromeBox helmBackRect;
         ChromeBox helmForwardRect;
         ChromeBox helmReloadRect;
@@ -120,6 +126,7 @@ public:
         ChromeBox downloadsRect;
         ChromeBox extensionsRect;
         ChromeBox bookmarksRect;
+        ChromeBox foldDoorRect;
         std::vector<ChromeBox> spaceButtonRects;
         std::vector<SidebarSpaceItem> spaceItems;
 
@@ -148,11 +155,13 @@ public:
         std::function<void()> onBack;
         std::function<void()> onForward;
         std::function<void()> onReload;
+        std::function<void()> onLogoHome;
         std::function<void(std::string_view spaceId)> onSwitchSpace;
         std::function<void()> onBookmarksDoor;
         std::function<void()> onDownloadsDoor;
         std::function<void()> onExtensionsDoor;
         std::function<void()> onProfileDoor;
+        std::function<void()> onToggleSidebar;
         std::function<void(const HitTarget& target, float xDip, float yDip)> onContextMenu;
         std::function<void(uint64_t draggedTabId, float xDip, float yDip)> onTabDropped;
     };
@@ -204,6 +213,8 @@ public:
     bool onRightClick(float xDip, float yDip);
     bool onMouseWheel(float xDip, float yDip, int wheelDelta);
     void clearHover() noexcept;
+    void cancelInteractions() noexcept;
+    bool isDragging() const noexcept { return draggingTab_; }
     bool tick(double dtSeconds, const motion::MotionPolicy& policy);
 
     bool wantsHandCursor(float xDip, float yDip) const noexcept;

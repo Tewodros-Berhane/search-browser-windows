@@ -143,6 +143,9 @@ public:
 
     void setOnAsyncUpdated(std::function<void()> cb);
     void setUiDispatcher(std::function<void(std::function<void()>)> dispatch);
+    void setGroupFoldAvailability(std::function<std::pair<bool, bool>()> fn) {
+        groupFoldAvail_ = std::move(fn);
+    }
 
 private:
     void rebuildOffers(bool allowAsyncSuggest);
@@ -181,6 +184,7 @@ private:
     uint64_t lastSuggestRound_ = 0;
     std::function<void()> onAsyncUpdated_;
     std::function<void(std::function<void()>)> uiDispatch_;
+    std::function<std::pair<bool, bool>()> groupFoldAvail_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 

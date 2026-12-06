@@ -22,6 +22,7 @@ struct AddressCommand {
         Downloads,
         Passwords,
         ToggleSidebar,
+        Archive,
         Menu,
         SettingsPage,
     };
@@ -42,6 +43,10 @@ public:
         bool commandBarEnabled = true;
         bool activeTabIsWeb = false;
         bool usesSpaces = true;
+        bool archiveEnabled = true;
+        bool showsPinRows = true;
+        bool canFoldGroups = false;
+        bool canUnfoldGroups = false;
     };
 
     static std::optional<AddressCommand> matching(std::string_view typed, const Availability& avail);

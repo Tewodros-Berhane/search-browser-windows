@@ -19,7 +19,7 @@ struct StaticCommandSpec {
     size_t aliasCount;
 };
 
-constexpr std::array<StaticCommandSpec, 9> kStaticCommands{{
+constexpr std::array<StaticCommandSpec, 10> kStaticCommands{{
     {AddressCommand::Kind::Settings, "app.settings", "Settings", "Ctrl+,", {"settings", "preferences", ""}, 2},
     {AddressCommand::Kind::NewTab, "file.newTab", "New Tab", "Ctrl+T", {"new tab", "", ""}, 1},
     {AddressCommand::Kind::NewPrivateTab, "file.newPrivateTab", "New Private Tab", "Ctrl+Shift+N",
@@ -27,9 +27,10 @@ constexpr std::array<StaticCommandSpec, 9> kStaticCommands{{
     {AddressCommand::Kind::NewSpace, "spaces.new", "New Space", "", {"new space", "", ""}, 1},
     {AddressCommand::Kind::Bookmarks, "bookmarks.show", "Bookmarks", "", {"bookmarks", "", ""}, 1},
     {AddressCommand::Kind::History, "history.show", "History", "Ctrl+H", {"history", "", ""}, 1},
+    {AddressCommand::Kind::Archive, "history.archive", "Archive", "", {"archive", "closed tabs", ""}, 2},
     {AddressCommand::Kind::Downloads, "history.downloads", "Downloads", "Ctrl+J", {"downloads", "", ""}, 1},
     {AddressCommand::Kind::Passwords, "app.passwords", "Passwords", "", {"passwords", "", ""}, 1},
-    {AddressCommand::Kind::ToggleSidebar, "view.sidebar", "Toggle Sidebar", "Ctrl+B",
+    {AddressCommand::Kind::ToggleSidebar, "view.sidebar", "Toggle Sidebar", "Ctrl+Shift+S",
      {"toggle sidebar", "sidebar", ""}, 2},
 }};
 
@@ -41,32 +42,50 @@ struct MenuCommandSpec {
     std::string_view alsoCalled;
 };
 
-constexpr std::array<MenuCommandSpec, 20> kMenuCommands{{
+constexpr std::array<MenuCommandSpec, 37> kMenuCommands{{
     {"app.settings", "Settings…", "Ctrl+,", false, ""},
     {"app.passwords", "Passwords…", "", false, ""},
     {"file.newTab", "New Tab", "Ctrl+T", false, ""},
     {"file.newPrivateTab", "New Private Tab", "Ctrl+Shift+N", false, ""},
     {"file.newWindow", "New Window", "Ctrl+N", false, ""},
     {"file.closeTab", "Close Tab", "Ctrl+W", false, ""},
+    {"file.closeWindow", "Close Window", "Ctrl+Shift+W", false, ""},
     {"file.reopen", "Reopen Closed Tab", "Ctrl+Shift+T", false, ""},
     {"edit.find", "Find in Page…", "Ctrl+F", true, ""},
-    {"view.sidebar", "Toggle Sidebar", "Ctrl+B", false, ""},
+    {"view.sidebar", "Toggle Sidebar", "Ctrl+Shift+S", false, ""},
+    {"view.fold", "Fold Sidebar", "Ctrl+S", false, "hide sidebar"},
+    {"view.foldGroups", "Fold All Tab Groups", "Ctrl+Alt+[", false, "collapse groups"},
+    {"view.unfoldGroups", "Unfold All Tab Groups", "Ctrl+Alt+]", false, "expand groups"},
     {"view.bookmarksBar", "Show Bookmarks Bar", "", false, ""},
     {"view.addressBar", "Toggle Address Bar", "", false, "always show address bar"},
+    {"view.reload", "Reload Page", "Ctrl+R", true, "refresh"},
+    {"view.reloadOrigin", "Reload From Origin", "Ctrl+Shift+R", true, "hard reload"},
     {"view.reader", "Reader View", "", true, "reader view"},
     {"view.zoomIn", "Zoom In", "Ctrl++", true, ""},
     {"view.zoomOut", "Zoom Out", "Ctrl+-", true, ""},
     {"view.zoomReset", "Actual Size", "Ctrl+0", true, ""},
     {"view.hide", "Hide Element", "", true, "zapper"},
     {"view.style", "Customize Page", "", true, "boost css"},
+    {"tabs.pin", "Pin Tab", "", true, ""},
+    {"tabs.pinRow", "Pin Tab as Row", "", true, "pin to sidebar"},
+    {"tabs.rename", "Rename Tab", "", false, ""},
+    {"tabs.duplicate", "Duplicate Tab", "", false, ""},
     {"tabs.mute", "Mute Tab", "", true, "mute"},
+    {"tabs.copyAddress", "Copy Page Address", "Ctrl+Shift+C", true, "copy url"},
+    {"tabs.copyMarkdown", "Copy as Markdown Link", "", true, "markdown"},
+    {"tabs.pasteAndGo", "Paste and Go", "Ctrl+Shift+V", false, ""},
+    {"tabs.closeOthers", "Close Other Tabs", "", false, ""},
+    {"tabs.next", "Next Tab", "Ctrl+Tab", false, ""},
+    {"tabs.previous", "Previous Tab", "Ctrl+Shift+Tab", false, ""},
     {"bookmarks.add", "Add Bookmark…", "Ctrl+Shift+B", true, "bookmark"},
-    {"history.clearData", "Clear Browsing Data…", "Ctrl+Shift+Del", false, ""},
+    {"history.archive", "Archive", "", false, "auto closed tabs"},
+    {"history.clearData", "Clear Browsing Data…", "Ctrl+Shift+Del", false, "clear history"},
 }};
 
 bool isStaticAvailable(const StaticCommandSpec& spec, const AddressCommands::Availability& avail) {
     if (!avail.commandBarEnabled) return false;
     if (spec.kind == AddressCommand::Kind::NewSpace && !avail.usesSpaces) return false;
+    if (spec.kind == AddressCommand::Kind::Archive && !avail.archiveEnabled) return false;
     return true;
 }
 
@@ -132,6 +151,7 @@ std::string AddressCommand::internalUrl() const {
     case Kind::Settings: return "search://settings";
     case Kind::Bookmarks: return "search://bookmarks";
     case Kind::History: return "search://history";
+    case Kind::Archive: return "search://archive";
     case Kind::Downloads: return "search://downloads";
     case Kind::Passwords: return "search://passwords";
     case Kind::SettingsPage:
@@ -237,6 +257,10 @@ std::vector<AddressCommand> AddressCommands::listed(std::string_view typed,
 
     for (const auto& m : kMenuCommands) {
         if (m.needsPage && !avail.activeTabIsWeb) continue;
+        if (m.id == "history.archive" && !avail.archiveEnabled) continue;
+        if (m.id == "tabs.pinRow" && !avail.showsPinRows) continue;
+        if (m.id == "view.foldGroups" && !avail.canFoldGroups) continue;
+        if (m.id == "view.unfoldGroups" && !avail.canUnfoldGroups) continue;
         consider(AddressCommand{AddressCommand::Kind::Menu, std::string(m.id), std::string(m.title),
                                 std::string(m.shortcut), std::nullopt},
                  m.alsoCalled);

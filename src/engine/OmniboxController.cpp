@@ -634,10 +634,16 @@ void OmniboxController::buildPlaceOffers(bool allowAsyncSuggest) {
     }
 
     // 3. Address Commands (`matching` at 0, `near` appended, `listed(4)` appended)
+    const auto [canFoldGroups, canUnfoldGroups] =
+        groupFoldAvail_ ? groupFoldAvail_() : std::pair<bool, bool>{false, false};
     const core::AddressCommands::Availability avail{
         prefs_.commandBar(),
         activeIsWeb,
         prefs_.usesSpaces(),
+        prefs_.tabLife() != design::TabLife::Never,
+        prefs_.showsPinRows(),
+        canFoldGroups,
+        canUnfoldGroups,
     };
     std::unordered_set<std::string> takenCmdIds;
     if (const auto exactCmd = core::AddressCommands::matching(typed_, avail)) {

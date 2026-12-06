@@ -42,6 +42,7 @@ struct TabStripSnapshot {
     std::vector<SidebarTabItem> pinnedTabs;
     std::vector<models::TabGroup> tabGroups;
     std::vector<SidebarTabItem> looseAndGroupedTabs;
+    std::unordered_map<std::string, int> groupShortcutNumbers;
 };
 
 /// Non-owning Direct2D/DirectWrite horizontal top tab strip (`TabBar.swift` parity).
@@ -127,6 +128,7 @@ public:
         ChromeBox extensionsRect;
         ChromeBox bookmarksRect;
         ChromeBox foldDoorRect;
+        std::optional<ChromeBox> dropIndicatorLine;
         std::vector<ChromeBox> spaceButtonRects;
         std::vector<SidebarSpaceItem> spaceItems;
 
@@ -138,6 +140,8 @@ public:
         std::vector<TabGroupView::GroupVisualItem> groupHeadings;
         std::vector<RenderedTabPill> loosePills;
         std::vector<HitTarget> hits; // Paint order; reverse for top-most nested hit
+        std::vector<core::GroupMemberFrame> looseDropFrames;
+        std::vector<core::GroupFrame> groupDropFrames;
     };
 
     struct Callbacks {
@@ -240,6 +244,7 @@ private:
     std::string editingGroupId_;
 
     float scrollX_ = 0.0f;
+    uint64_t lastActiveTabId_ = 0;
     float lastHoverX_ = -1.0f;
     float lastHoverY_ = -1.0f;
     HitTarget hoveredTarget_;

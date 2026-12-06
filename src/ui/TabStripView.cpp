@@ -1,6 +1,7 @@
 #include "ui/TabStripView.hpp"
 
 #include "core/AtRest.hpp"
+#include "ui/AtRestLine.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -46,6 +47,7 @@ TabStripSnapshot TabStripView::buildSnapshot(const engine::TabManager& tabManage
     }
 
     const auto shortcutMap = chrome.shortcutNumbers(modifierCtrlHeld);
+    snap.groupShortcutNumbers = shortcutMap;
     const uint64_t activeId = tabManager.activeTabId();
 
     for (const auto& tPtr : tabManager.tabs()) {
@@ -97,27 +99,34 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
     };
     pushHit(HitKind::DragStrip, out.stripRect);
 
-    // Count extra group heading widths and spaced groups for `TabChromeLayout::computeTopStrip`
-    std::vector<core::ChromeTabRef> refs;
-    refs.reserve(snap.looseAndGroupedTabs.size());
-    for (const auto& t : snap.looseAndGroupedTabs) {
-        core::ChromeTabRef r;
-        r.id = t.chromeId;
-        r.groupID = t.groupId;
-        refs.push_back(std::move(r));
-    }
-    const auto spacedIds = core::TabChromeState::spacedGroupIds(snap.tabGroups, true);
+    // Count extra group heading widths and visible tabs for `TabChromeLayout::computeTopStrip`
+    std::unordered_map<std::string, bool> groupCollapsedMap;
+    groupCollapsedMap.reserve(snap.tabGroups.size());
     float groupHeadWidths = 0.0f;
     for (const auto& g : snap.tabGroups) {
-        const float w = TabGroupView::measureHorizontalHeadingWidth(dwrite, g, g.collapsed);
+        groupCollapsedMap[g.id] = g.collapsed;
+        const bool showCollapsed = g.collapsed && prefs.showsTabShortcuts();
+        const float w = TabGroupView::measureHorizontalHeadingWidth(dwrite, g, showCollapsed);
         groupHeadWidths += w + design::Metrics::tabGap;
     }
+    int visibleTabCount = 0;
+    for (const auto& t : snap.looseAndGroupedTabs) {
+        if (!t.groupId.has_value()) {
+            ++visibleTabCount;
+        } else {
+            const auto git = groupCollapsedMap.find(*t.groupId);
+            if (git == groupCollapsedMap.end() || !git->second || t.active) {
+                ++visibleTabCount;
+            }
+        }
+    }
+    const auto spacedIds = core::TabChromeState::spacedGroupIds(snap.tabGroups, true);
     const float heldW = widthHold_.isHeld() ? widthHold_.heldWidth() : 0.0f;
     out.metrics = TabChromeLayout::computeTopStrip(clientWidthDip,
                                                    out.captions,
                                                    prefs,
                                                    snap.fullScreen,
-                                                   static_cast<int>(snap.looseAndGroupedTabs.size()),
+                                                   visibleTabCount,
                                                    static_cast<int>(snap.pinnedTabs.size()),
                                                    groupHeadWidths,
                                                    static_cast<int>(spacedIds.size()),
@@ -295,6 +304,7 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
     // 3. Scrollable Tab Run Viewport (`leftX` .. `rightX - plusReserve`)
     const float plusReserve = plusWidthDip + 8.0f;
     out.scrollViewportRect = ChromeBox{leftX, bandTop, std::max(leftX, rightX - plusReserve), bandTop + bandHeightDip};
+    const size_t baseHitCount = out.hits.size();
     auto pushViewportHit = [&](HitKind kind, const ChromeBox& r, uint64_t tabId = 0, std::string_view itemId = {}) {
         if (r.empty() || out.scrollViewportRect.empty()) {
             return;
@@ -305,40 +315,15 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
             pushHit(kind, clipped, tabId, itemId);
         }
     };
-    float runX = leftX - scrollX_;
 
-    // 3a. Pinned Strip Tabs + PinLine
-    for (const auto& pt : snap.pinnedTabs) {
-        RenderedTabPill pill;
-        pill.tab = pt;
-        pill.compact = true;
-        pill.rect = ChromeBox{runX, pillTop, runX + design::Metrics::pinWidth, pillBottom};
-        pill.iconRect = ChromeBox{pill.rect.midX() - 7.5f, pill.rect.midY() - 7.5f,
-                                  pill.rect.midX() + 7.5f, pill.rect.midY() + 7.5f};
-        pill.hovered = ((hoveredTarget_.kind == HitKind::PinnedTab || hoveredTarget_.kind == HitKind::PinnedSpeaker) &&
-                        hoveredTarget_.tabId == pt.tabId);
-        if (pt.playingAudio || pt.muted) {
-            pill.speakerRect = ChromeBox{pill.rect.right - 10.0f, pill.rect.bottom - 10.0f,
-                                         pill.rect.right + 3.0f, pill.rect.bottom + 3.0f};
-        }
-        pushViewportHit(HitKind::PinnedTab, pill.rect, pt.tabId, pt.chromeId);
-        if (!pill.speakerRect.empty()) {
-            pushViewportHit(HitKind::PinnedSpeaker, pill.speakerRect, pt.tabId, pt.chromeId);
-        }
-        out.pinnedPills.push_back(std::move(pill));
-        runX += design::Metrics::pinWidth + design::Metrics::tabGap;
-    }
-
-    if (!snap.pinnedTabs.empty() && !snap.looseAndGroupedTabs.empty()) {
-        runX += design::Metrics::pinLineSpace - design::Metrics::tabGap;
-        out.pinLineRect = ChromeBox{runX, pillTop + 4.0f, runX + 1.0f, pillBottom - 4.0f};
-        runX += 1.0f + design::Metrics::pinLineSpace;
-    }
-
-    // 3b. Group Headings + Grouped Tabs + Loose Tabs
     std::unordered_map<std::string, std::vector<const SidebarTabItem*>> membersByGroup;
     std::vector<const SidebarTabItem*> looseItems;
+    uint64_t currentActiveTabId = 0;
+    for (const auto& pt : snap.pinnedTabs) {
+        if (pt.active) currentActiveTabId = pt.tabId;
+    }
     for (const auto& t : snap.looseAndGroupedTabs) {
+        if (t.active) currentActiveTabId = t.tabId;
         if (t.groupId.has_value()) {
             membersByGroup[*t.groupId].push_back(&t);
         } else {
@@ -347,121 +332,238 @@ const TabStripView::Layout& TabStripView::computeLayout(float clientWidthDip,
     }
 
     const float room = std::max(0.0f, out.scrollViewportRect.width());
-    out.loosePills.reserve(snap.looseAndGroupedTabs.size());
-    out.hits.reserve(snap.looseAndGroupedTabs.size() + snap.tabGroups.size() + 24);
-    auto emitLoosePill = [&](const SidebarTabItem& t, float& xPos, bool inOpenGroup, bool firstPiece, bool lastPiece,
-                             std::optional<int> groupColour) {
-        const bool isEditing = (editingTabId_ == t.tabId);
-        float w = isEditing ? std::min(340.0f, std::max(out.metrics.tabWidth, room)) : out.metrics.tabWidth;
-        w = std::max(design::Metrics::tabMinWidth, w);
-        RenderedTabPill pill;
-        pill.tab = t;
-        pill.editing = isEditing;
-        pill.compact = (!isEditing && w < design::Metrics::tabTitled);
-        pill.rect = ChromeBox{xPos, pillTop, xPos + w, pillBottom};
-        pill.hovered = ((hoveredTarget_.kind == HitKind::TabPill || hoveredTarget_.kind == HitKind::TabCloseButton ||
-                         hoveredTarget_.kind == HitKind::TabSpeakerButton) &&
-                        hoveredTarget_.tabId == t.tabId);
-        pill.pressedGive = (prefs.tabsGive() && pressedTarget_.tabId == t.tabId && givePressRemainingSec_ > 0.0);
+    auto emitTabRun = [&](float useScroll) -> float {
+        out.hits.resize(baseHitCount);
+        out.pinLineRect = ChromeBox{};
+        out.pinnedPills.clear();
+        out.groupBandPieces.clear();
+        out.groupBandColours.clear();
+        out.groupBandFirst.clear();
+        out.groupBandLast.clear();
+        out.groupHeadings.clear();
+        out.loosePills.clear();
+        out.looseDropFrames.clear();
+        out.groupDropFrames.clear();
+        out.dropIndicatorLine.reset();
 
-        if (pill.compact) {
+        float runX = leftX - useScroll;
+
+        // 3a. Pinned Strip Tabs + PinLine
+        for (const auto& pt : snap.pinnedTabs) {
+            RenderedTabPill pill;
+            pill.tab = pt;
+            pill.compact = true;
+            pill.rect = ChromeBox{runX, pillTop, runX + design::Metrics::pinWidth, pillBottom};
             pill.iconRect = ChromeBox{pill.rect.midX() - 7.5f, pill.rect.midY() - 7.5f,
                                       pill.rect.midX() + 7.5f, pill.rect.midY() + 7.5f};
-            if (pill.hovered && t.active && t.showClose) {
-                pill.closeRect = ChromeBox{pill.rect.midX() - 11.0f, pill.rect.midY() - 11.0f,
-                                           pill.rect.midX() + 11.0f, pill.rect.midY() + 11.0f};
+            pill.hovered = ((hoveredTarget_.kind == HitKind::PinnedTab || hoveredTarget_.kind == HitKind::PinnedSpeaker) &&
+                            hoveredTarget_.tabId == pt.tabId);
+            if (pt.playingAudio || pt.muted) {
+                pill.speakerRect = ChromeBox{pill.rect.right - 10.0f, pill.rect.bottom - 10.0f,
+                                             pill.rect.right + 3.0f, pill.rect.bottom + 3.0f};
             }
-        } else {
-            const float padL = pill.rect.left + design::Metrics::tabLead;
-            pill.iconRect = ChromeBox{padL, pill.rect.midY() - 7.5f, padL + design::Metrics::tabMark,
-                                      pill.rect.midY() + 7.5f};
-            float rightLimit = pill.rect.right - design::Metrics::tabTrail;
-            if ((pill.hovered || t.active) && t.showClose) {
-                pill.closeRect = ChromeBox{rightLimit - 16.0f, pill.rect.top + 3.0f,
-                                           rightLimit, pill.rect.bottom - 3.0f};
-                rightLimit -= 18.0f;
-            }
-            if (t.playingAudio || t.muted) {
-                pill.speakerRect = ChromeBox{rightLimit - 16.0f, pill.rect.midY() - 7.5f,
-                                             rightLimit, pill.rect.midY() + 7.5f};
-                rightLimit -= 18.0f;
-            }
-            pill.textRect = ChromeBox{pill.iconRect.right + design::Metrics::tabSpacing, pill.rect.top,
-                                      std::max(pill.iconRect.right + design::Metrics::tabSpacing, rightLimit),
-                                      pill.rect.bottom};
-        }
-
-        if (inOpenGroup) {
-            out.groupBandPieces.push_back(pill.rect);
-            out.groupBandColours.push_back(groupColour);
-            out.groupBandFirst.push_back(firstPiece);
-            out.groupBandLast.push_back(lastPiece);
-        }
-
-        if (pill.rect.right >= out.scrollViewportRect.left - 36.0f &&
-            pill.rect.left <= out.scrollViewportRect.right + 36.0f) {
-            pushViewportHit(HitKind::TabPill, pill.rect, t.tabId, t.chromeId);
+            pushViewportHit(HitKind::PinnedTab, pill.rect, pt.tabId, pt.chromeId);
             if (!pill.speakerRect.empty()) {
-                pushViewportHit(HitKind::TabSpeakerButton, pill.speakerRect, t.tabId, t.chromeId);
+                pushViewportHit(HitKind::PinnedSpeaker, pill.speakerRect, pt.tabId, pt.chromeId);
             }
-            if (!pill.closeRect.empty()) {
-                pushViewportHit(HitKind::TabCloseButton, pill.closeRect, t.tabId, t.chromeId);
-            }
+            out.pinnedPills.push_back(std::move(pill));
+            runX += design::Metrics::pinWidth + design::Metrics::tabGap;
         }
-        out.loosePills.push_back(std::move(pill));
-        xPos += w + design::Metrics::tabGap;
-    };
 
-    for (const auto& g : snap.tabGroups) {
-        const auto it = membersByGroup.find(g.id);
-        const std::vector<const SidebarTabItem*>* members = (it != membersByGroup.end()) ? &it->second : nullptr;
-        const bool showCollapsed = g.collapsed;
-        const float headW = TabGroupView::measureHorizontalHeadingWidth(dwrite, g, showCollapsed);
-        const ChromeBox hRect{runX, pillTop, runX + headW, pillBottom};
-
-        TabGroupView::GroupVisualItem gvi;
-        gvi.group = g;
-        gvi.headingRect = hRect;
-        gvi.isHovered = (hoveredTarget_.kind == HitKind::GroupHeading && hoveredTarget_.itemId == g.id);
-        gvi.editingName = (editingGroupId_ == g.id);
-        pushViewportHit(HitKind::GroupHeading, hRect, 0, g.id);
-        out.groupHeadings.push_back(std::move(gvi));
-
-        const bool hasMembers = (members && !members->empty() && !g.collapsed);
-        if (!g.collapsed) {
-            out.groupBandPieces.push_back(hRect);
-            out.groupBandColours.push_back(g.colour);
-            out.groupBandFirst.push_back(true);
-            out.groupBandLast.push_back(!hasMembers);
+        if (!snap.pinnedTabs.empty() && (!snap.looseAndGroupedTabs.empty() || !snap.tabGroups.empty())) {
+            runX += design::Metrics::pinLineSpace - design::Metrics::tabGap;
+            out.pinLineRect = ChromeBox{runX, pillTop + 4.0f, runX + 1.0f, pillBottom - 4.0f};
+            runX += 1.0f + design::Metrics::pinLineSpace;
         }
-        runX += headW + design::Metrics::tabGap;
 
-        if (members) {
-            if (g.collapsed) {
-                for (const auto* m : *members) {
-                    if (m->active) {
-                        emitLoosePill(*m, runX, false, false, false, g.colour);
-                    }
+        // 3b. Group Headings + Grouped Tabs + Loose Tabs
+        out.loosePills.reserve(snap.looseAndGroupedTabs.size());
+        auto emitLoosePill = [&](const SidebarTabItem& t, float& xPos, bool inOpenGroup, bool firstPiece, bool lastPiece,
+                                 std::optional<int> groupColour) {
+            const bool isEditing = (editingTabId_ == t.tabId);
+            float w = isEditing ? std::min(340.0f, std::max(out.metrics.tabWidth, room)) : out.metrics.tabWidth;
+            w = std::max(design::Metrics::tabMinWidth, w);
+            RenderedTabPill pill;
+            pill.tab = t;
+            pill.editing = isEditing;
+            pill.compact = (!isEditing && w < design::Metrics::tabTitled);
+            pill.rect = ChromeBox{xPos, pillTop, xPos + w, pillBottom};
+            pill.hovered = ((hoveredTarget_.kind == HitKind::TabPill || hoveredTarget_.kind == HitKind::TabCloseButton ||
+                             hoveredTarget_.kind == HitKind::TabSpeakerButton) &&
+                            hoveredTarget_.tabId == t.tabId);
+            pill.pressedGive = (prefs.tabsGive() && pressedTarget_.tabId == t.tabId && givePressRemainingSec_ > 0.0);
+
+            if (pill.compact) {
+                pill.iconRect = ChromeBox{pill.rect.midX() - 7.5f, pill.rect.midY() - 7.5f,
+                                          pill.rect.midX() + 7.5f, pill.rect.midY() + 7.5f};
+                if (pill.hovered && t.active && !isEditing && t.showClose) {
+                    pill.closeRect = ChromeBox{pill.rect.midX() - 11.0f, pill.rect.midY() - 11.0f,
+                                               pill.rect.midX() + 11.0f, pill.rect.midY() + 11.0f};
                 }
             } else {
-                for (size_t mi = 0; mi < members->size(); ++mi) {
-                    emitLoosePill(*(*members)[mi], runX, true, false, (mi + 1 == members->size()), g.colour);
+                const float padL = pill.rect.left + design::Metrics::tabLead;
+                pill.iconRect = ChromeBox{padL, pill.rect.midY() - 7.5f, padL + design::Metrics::tabMark,
+                                          pill.rect.midY() + 7.5f};
+                float rightLimit = pill.rect.right - design::Metrics::tabTrail;
+                if (t.showClose) {
+                    if (pill.hovered && !isEditing) {
+                        pill.closeRect = ChromeBox{rightLimit - 16.0f, pill.rect.top + 3.0f,
+                                                   rightLimit, pill.rect.bottom - 3.0f};
+                    }
+                    rightLimit -= 18.0f;
+                }
+                if (t.playingAudio || t.muted) {
+                    pill.speakerRect = ChromeBox{rightLimit - 16.0f, pill.rect.midY() - 7.5f,
+                                                 rightLimit, pill.rect.midY() + 7.5f};
+                    rightLimit -= 18.0f;
+                }
+                pill.textRect = ChromeBox{pill.iconRect.right + design::Metrics::tabSpacing, pill.rect.top,
+                                          std::max(pill.iconRect.right + design::Metrics::tabSpacing, rightLimit),
+                                          pill.rect.bottom};
+            }
+
+            if (inOpenGroup) {
+                out.groupBandPieces.push_back(pill.rect);
+                out.groupBandColours.push_back(groupColour);
+                out.groupBandFirst.push_back(firstPiece);
+                out.groupBandLast.push_back(lastPiece);
+                if (!out.groupDropFrames.empty()) {
+                    out.groupDropFrames.back().members.push_back(
+                        core::GroupMemberFrame{t.chromeId, pill.rect.toCoreRect()});
+                }
+            } else {
+                out.looseDropFrames.push_back(core::GroupMemberFrame{t.chromeId, pill.rect.toCoreRect()});
+            }
+
+            if (pill.rect.right >= out.scrollViewportRect.left - 36.0f &&
+                pill.rect.left <= out.scrollViewportRect.right + 36.0f) {
+                pushViewportHit(HitKind::TabPill, pill.rect, t.tabId, t.chromeId);
+                if (!pill.speakerRect.empty()) {
+                    pushViewportHit(HitKind::TabSpeakerButton, pill.speakerRect, t.tabId, t.chromeId);
+                }
+                if (!pill.closeRect.empty()) {
+                    pushViewportHit(HitKind::TabCloseButton, pill.closeRect, t.tabId, t.chromeId);
+                }
+            }
+            out.loosePills.push_back(std::move(pill));
+            xPos += w + design::Metrics::tabGap;
+        };
+
+        for (const auto& g : snap.tabGroups) {
+            const auto it = membersByGroup.find(g.id);
+            const std::vector<const SidebarTabItem*>* members = (it != membersByGroup.end()) ? &it->second : nullptr;
+            const bool showShortcut = g.collapsed && prefs.showsTabShortcuts();
+            const float headW = TabGroupView::measureHorizontalHeadingWidth(dwrite, g, showShortcut);
+            const ChromeBox hRect{runX, pillTop, runX + headW, pillBottom};
+
+            TabGroupView::GroupVisualItem gvi;
+            gvi.group = g;
+            gvi.headingRect = hRect;
+            if (const auto sit = snap.groupShortcutNumbers.find(g.id); sit != snap.groupShortcutNumbers.end()) {
+                gvi.shortcutNumber = sit->second;
+            }
+            gvi.isHovered = (hoveredTarget_.kind == HitKind::GroupHeading && hoveredTarget_.itemId == g.id);
+            gvi.isDropTarget = draggingTab_ && hRect.contains(lastHoverX_, lastHoverY_);
+            gvi.editingName = (editingGroupId_ == g.id);
+            pushViewportHit(HitKind::GroupHeading, hRect, 0, g.id);
+            out.groupHeadings.push_back(std::move(gvi));
+            out.groupDropFrames.push_back(core::GroupFrame{g.id, hRect.toCoreRect(), {}});
+
+            const bool hasMembers = (members && !members->empty() && !g.collapsed);
+            if (!g.collapsed) {
+                out.groupBandPieces.push_back(hRect);
+                out.groupBandColours.push_back(g.colour);
+                out.groupBandFirst.push_back(true);
+                out.groupBandLast.push_back(!hasMembers);
+            }
+            runX += headW + design::Metrics::tabGap;
+
+            if (members) {
+                if (g.collapsed) {
+                    for (const auto* m : *members) {
+                        if (m->active) {
+                            emitLoosePill(*m, runX, false, false, false, g.colour);
+                        }
+                    }
+                } else {
+                    for (size_t mi = 0; mi < members->size(); ++mi) {
+                        emitLoosePill(*(*members)[mi], runX, true, false, (mi + 1 == members->size()), g.colour);
+                    }
+                }
+            }
+            if (spacedIds.contains(g.id)) {
+                runX += TabGroupView::groupBandAirExtra;
+            }
+        }
+
+        for (const auto* lt : looseItems) {
+            emitLoosePill(*lt, runX, false, false, false, std::nullopt);
+        }
+
+        return runX;
+    };
+
+    float runX = emitTabRun(scrollX_);
+    out.totalRunWidth = std::max(0.0f, (runX + scrollX_) - leftX);
+    const float maxScroll = std::max(0.0f, out.totalRunWidth - out.scrollViewportRect.width());
+    float nextScroll = std::clamp(scrollX_, 0.0f, maxScroll);
+    if (currentActiveTabId != 0 && currentActiveTabId != lastActiveTabId_) {
+        lastActiveTabId_ = currentActiveTabId;
+        const ChromeBox* actBox = nullptr;
+        for (const auto& pp : out.pinnedPills) {
+            if (pp.tab.active) {
+                actBox = &pp.rect;
+                break;
+            }
+        }
+        if (!actBox) {
+            for (const auto& lp : out.loosePills) {
+                if (lp.tab.active) {
+                    actBox = &lp.rect;
+                    break;
                 }
             }
         }
-        if (spacedIds.contains(g.id)) {
-            runX += TabGroupView::groupBandAirExtra;
+        if (actBox && !out.scrollViewportRect.empty()) {
+            if (actBox->left < out.scrollViewportRect.left) {
+                nextScroll = std::clamp(nextScroll + (actBox->left - out.scrollViewportRect.left), 0.0f, maxScroll);
+            } else if (actBox->right > out.scrollViewportRect.right) {
+                nextScroll = std::clamp(nextScroll + (actBox->right - out.scrollViewportRect.right), 0.0f, maxScroll);
+            }
         }
     }
-
-    for (const auto* lt : looseItems) {
-        emitLoosePill(*lt, runX, false, false, false, std::nullopt);
+    if (nextScroll != scrollX_) {
+        scrollX_ = nextScroll;
+        runX = emitTabRun(scrollX_);
+    } else {
+        scrollX_ = nextScroll;
     }
-
-    out.totalRunWidth = std::max(0.0f, (runX + scrollX_) - leftX);
-    const float maxScroll = std::max(0.0f, out.totalRunWidth - out.scrollViewportRect.width());
-    scrollX_ = std::clamp(scrollX_, 0.0f, maxScroll);
     out.scrollOffset = scrollX_;
+
+    if (draggingTab_ && out.scrollViewportRect.contains(lastHoverX_, lastHoverY_)) {
+        const ChromeBox* bestBox = nullptr;
+        float bestDist = 1e9f;
+        bool bestBefore = true;
+        auto considerBox = [&](const ChromeBox& b) {
+            const float d = std::abs(lastHoverX_ - b.midX());
+            if (d < bestDist) {
+                bestDist = d;
+                bestBox = &b;
+                bestBefore = (lastHoverX_ < b.midX());
+            }
+        };
+        for (const auto& pp : out.pinnedPills) {
+            considerBox(pp.rect);
+        }
+        for (const auto& lp : out.loosePills) {
+            considerBox(lp.rect);
+        }
+        if (bestBox) {
+            const float lineX = bestBefore ? (bestBox->left - design::Metrics::tabGap * 0.5f)
+                                           : (bestBox->right + design::Metrics::tabGap * 0.5f);
+            out.dropIndicatorLine = ChromeBox{lineX - 1.0f, pillTop + 2.0f, lineX + 1.0f, pillBottom - 2.0f};
+        }
+    }
 
     // Trailing `+` New Tab button anchored right after visible tabs (clamped inside usable strip width)
     const float maxPlusLeft = std::max(out.scrollViewportRect.left, rightX - plusWidthDip - 2.0f);
@@ -510,6 +612,9 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
             brush->SetColor(TabChromeDraw::toColor(groundCol));
             ctx->FillRectangle(TabChromeDraw::toD2D(layout.stripRect), brush.Get());
         }
+    } else if (layout.twoRow) {
+        brush->SetColor(TabChromeDraw::toColor(design::Palette::ground.resolve(isDark).withAlpha(0.76f)));
+        ctx->FillRectangle(TabChromeDraw::toD2D(layout.navRowRect), brush.Get());
     }
     if (!layout.isFrameSurface) {
         brush->SetColor(TabChromeDraw::toColor(design::Palette::hairline.resolve(isDark)));
@@ -621,16 +726,27 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                                                layout.groupBandLast[i], isDark, layout.isFrameSurface);
         }
 
-        // LensMotion horizontal slide target
+        // LensMotion horizontal slide target (cleared when an active tab is pinned)
+        bool aimedLoose = false;
         for (const auto& lp : layout.loosePills) {
             if (lp.tab.active) {
                 lens_.aim(lp.rect, lp.tab.chromeId, snap.spaceId, policy);
+                aimedLoose = true;
                 break;
             }
         }
+        if (!aimedLoose) {
+            lens_.reset();
+        }
         if (lens_.hasTarget()) {
-            const ChromeBox lensBox = lens_.currentBox();
+            ChromeBox lensBox = lens_.currentBox();
             if (!lensBox.empty()) {
+                const auto [wScale, hScale] = lens_.stretchScale();
+                if (std::abs(wScale - 1.0) > 0.001 || std::abs(hScale - 1.0) > 0.001) {
+                    const float dw = lensBox.width() * static_cast<float>(wScale - 1.0) * 0.5f;
+                    const float dh = lensBox.height() * static_cast<float>(hScale - 1.0) * 0.5f;
+                    lensBox = ChromeBox{lensBox.left - dw, lensBox.top - dh, lensBox.right + dw, lensBox.bottom + dh};
+                }
                 const auto app = TabHighlightAppearance::resolve(prefs.liquidTabs(), isDark, layout.isFrameSurface,
                                                                  true, false, false, false, policy);
                 brush->SetColor(TabChromeDraw::toColor(app.fill));
@@ -664,7 +780,12 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                 ctx->DrawRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(pp.rect), 9.0f, 9.0f), brush.Get(),
                                           app.borderWidthDip);
             }
-            if (pp.tab.loading) {
+            if (pp.tab.shortcutNumber.has_value()) {
+                TabChromeDraw::drawSingleLineText(
+                    ctx, dwrite, brush.Get(), std::to_wstring(*pp.tab.shortcutNumber), pp.iconRect, 11.0f, true,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    TabChromeDraw::toColor(design::Palette::ink.resolve(isDark).withAlpha(0.75f)), false);
+            } else if (pp.tab.loading) {
                 TabChromeDraw::drawLoadingRing(ctx, brush.Get(), pp.iconRect, spinPhaseRad_,
                                                design::Palette::muted.resolve(isDark));
             } else {
@@ -672,7 +793,7 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                                                      pp.tab.url, pp.tab.monogram, 1.0f, isDark, pp.tab.isPrivate,
                                                      pp.tab.asleep);
             }
-            if (pp.tab.unreadCount.has_value()) {
+            if (pp.tab.unreadCount.has_value() && !pp.tab.shortcutNumber.has_value()) {
                 TabChromeDraw::drawUnreadBadge(ctx, dwrite, brush.Get(), pp.iconRect, *pp.tab.unreadCount, groundCol);
             }
             if (!pp.speakerRect.empty()) {
@@ -692,26 +813,62 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                                                   layout.isFrameSurface, gh.editingName ? &inlineEditor_ : nullptr);
         }
 
+        bool drewActiveReading = false;
         for (const auto& lp : layout.loosePills) {
+            ChromeBox drawRect = lp.rect;
+            if (lp.pressedGive) {
+                const float insetX = drawRect.width() * (1.0f - static_cast<float>(motion::givePressScale)) * 0.5f;
+                const float insetY = drawRect.height() * (1.0f - static_cast<float>(motion::givePressScale)) * 0.5f;
+                drawRect = ChromeBox{drawRect.left + insetX, drawRect.top + insetY,
+                                     drawRect.right - insetX, drawRect.bottom - insetY};
+            }
+
             if (!lp.tab.active && (lp.tab.selected || lp.hovered)) {
                 const auto app = TabHighlightAppearance::resolve(prefs.liquidTabs(), isDark, layout.isFrameSurface,
                                                                  lp.tab.selected, lp.hovered, false, false, policy);
                 brush->SetColor(TabChromeDraw::toColor(app.fill));
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(lp.rect), 9.0f, 9.0f), brush.Get());
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(drawRect), 9.0f, 9.0f), brush.Get());
                 if (app.borderWidthDip > 0.0f) {
                     brush->SetColor(TabChromeDraw::toColor(app.border));
-                    ctx->DrawRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(lp.rect), 9.0f, 9.0f), brush.Get(),
-                                              app.borderWidthDip);
+                    ctx->DrawRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(drawRect), 9.0f, 9.0f),
+                                              brush.Get(), app.borderWidthDip);
                 }
             }
 
-            if (lp.tab.loading) {
+            if (!lp.compact && lp.tab.active && prefs.showsReading() && lp.tab.readingProgress > 0.0) {
+                readingFill_.setReading(true, policy);
+                drewActiveReading = true;
+                const float pw = drawRect.width() * static_cast<float>(std::clamp(lp.tab.readingProgress, 0.0, 1.0));
+                const ChromeBox prog{drawRect.left, drawRect.top, drawRect.left + pw, drawRect.bottom};
+                Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+                ctx->GetFactory(&factory);
+                Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> rrGeo;
+                if (factory && SUCCEEDED(factory->CreateRoundedRectangleGeometry(
+                                   D2D1::RoundedRect(TabChromeDraw::toD2D(drawRect), 9.0f, 9.0f), &rrGeo))) {
+                    D2D1_LAYER_PARAMETERS1 lp1 = D2D1::LayerParameters1(
+                        TabChromeDraw::toD2D(drawRect), rrGeo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    ctx->PushLayer(&lp1, nullptr);
+                    brush->SetColor(TabChromeDraw::toColor(readingFill_.fill(isDark)));
+                    ctx->FillRectangle(TabChromeDraw::toD2D(prog), brush.Get());
+                    ctx->PopLayer();
+                } else {
+                    brush->SetColor(TabChromeDraw::toColor(readingFill_.fill(isDark)));
+                    ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(prog), 9.0f, 9.0f), brush.Get());
+                }
+            }
+
+            if (lp.tab.shortcutNumber.has_value() && !lp.editing) {
+                TabChromeDraw::drawSingleLineText(
+                    ctx, dwrite, brush.Get(), std::to_wstring(*lp.tab.shortcutNumber), lp.iconRect, 11.0f, true,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    TabChromeDraw::toColor(design::Palette::ink.resolve(isDark).withAlpha(0.75f)), false);
+            } else if (lp.tab.loading) {
                 TabChromeDraw::drawLoadingRing(ctx, brush.Get(), lp.iconRect, spinPhaseRad_,
                                                design::Palette::muted.resolve(isDark));
-            } else if (!lp.compact || !lp.hovered || !lp.tab.active) {
+            } else if (!lp.editing && (!lp.compact || !lp.hovered || !lp.tab.active)) {
                 TabChromeDraw::drawFaviconOrMonogram(ctx, dwrite, brush.Get(), bitmapCache_, favicons, lp.iconRect,
                                                      lp.tab.url, lp.tab.monogram, 1.0f, isDark, lp.tab.isPrivate,
-                                                     lp.tab.dim);
+                                                     lp.tab.dim && !lp.hovered);
             }
 
             if (!lp.compact) {
@@ -722,21 +879,32 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                                          TabChromeDraw::toColor(design::Palette::ink.resolve(isDark).withAlpha(0.14f)),
                                          TabChromeDraw::toColor(design::Palette::ink.resolve(isDark)));
                 } else {
-                    const design::RGBA textCol =
+                    design::RGBA textCol =
                         lp.tab.active ? design::Palette::ink.resolve(isDark)
                                       : ((lp.hovered || prefs.highContrastText())
                                              ? design::Palette::ink.resolve(isDark).withAlpha(
                                                    prefs.highContrastText() ? 1.0f : 0.7f)
                                              : greys.muted.resolve(isDark));
-                    const std::string displayTitle =
-                        (lp.tab.active && !lp.hovered && prefs.showsAddress() && !lp.tab.url.empty())
-                            ? TabChromeDraw::formatAtRestText(lp.tab.url)
-                            : lp.tab.label;
-                    TabChromeDraw::drawSingleLineText(ctx, dwrite, brush.Get(), textkit::utf8ToWide(displayTitle),
-                                                      lp.textRect, 12.5f, false, DWRITE_TEXT_ALIGNMENT_LEADING,
-                                                      TabChromeDraw::toColor(textCol));
+                    if (lp.tab.dim && !lp.hovered) {
+                        textCol = textCol.withAlpha(textCol.a * 0.45f);
+                    }
+                    if (lp.tab.active && !lp.hovered && prefs.showsAddress() && !lp.tab.url.empty()) {
+                        const AtRestPlan plan = AtRestLine::build(
+                            lp.tab.url, prefs.showsAddress(), false, 12.5f, lp.textRect.width(), dwrite);
+                        if (plan.visible && !plan.segments.empty()) {
+                            AtRestLine::render(ctx, dwrite, brush.Get(), lp.textRect, plan, 12.5f, textCol.a, isDark);
+                        } else {
+                            TabChromeDraw::drawSingleLineText(ctx, dwrite, brush.Get(), textkit::utf8ToWide(lp.tab.label),
+                                                              lp.textRect, 12.5f, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                                              TabChromeDraw::toColor(textCol));
+                        }
+                    } else {
+                        TabChromeDraw::drawSingleLineText(ctx, dwrite, brush.Get(), textkit::utf8ToWide(lp.tab.label),
+                                                          lp.textRect, 12.5f, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                                          TabChromeDraw::toColor(textCol));
+                    }
                 }
-                if (!lp.speakerRect.empty()) {
+                if (!lp.speakerRect.empty() && !lp.editing) {
                     TabChromeDraw::drawSingleLineText(ctx, dwrite, brush.Get(), lp.tab.muted ? L"🔇" : L"🔊",
                                                       lp.speakerRect, 9.5f, false, DWRITE_TEXT_ALIGNMENT_CENTER,
                                                       TabChromeDraw::toColor(design::Palette::muted.resolve(isDark)),
@@ -744,7 +912,7 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                 }
             }
 
-            if (!lp.closeRect.empty()) {
+            if (!lp.closeRect.empty() && !lp.editing) {
                 const ChromeBox xBox{lp.closeRect.midX() - 7.0f, lp.closeRect.midY() - 7.0f,
                                      lp.closeRect.midX() + 7.0f, lp.closeRect.midY() + 7.0f};
                 TabChromeDraw::drawCloseOrPutAwayButton(
@@ -752,6 +920,15 @@ void TabStripView::render(ID2D1DeviceContext* ctx,
                     hoveredTarget_.kind == HitKind::TabCloseButton && hoveredTarget_.tabId == lp.tab.tabId, true,
                     isDark);
             }
+        }
+        if (!drewActiveReading) {
+            readingFill_.setReading(false, policy);
+        }
+
+        if (layout.dropIndicatorLine.has_value() && !layout.dropIndicatorLine->empty()) {
+            brush->SetColor(TabChromeDraw::toColor(design::Palette::ink.resolve(isDark).withAlpha(0.75f)));
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(*layout.dropIndicatorLine), 1.0f, 1.0f),
+                                      brush.Get());
         }
 
         ctx->PopAxisAlignedClip();

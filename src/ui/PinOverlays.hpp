@@ -79,6 +79,8 @@ public:
 
     void beginHover(const CardModel& model, const ChromeBox& anchorScreenDip, bool rightSideSidebar,
                     const PopoverSide::Rect& workAreaDip);
+    void updatePicture(uint64_t tabId, std::shared_ptr<engine::KeptPicture> pic, const ChromeBox& anchorScreenDip,
+                       bool rightSideSidebar, const PopoverSide::Rect& workAreaDip);
     void endHover() noexcept;
     void dismiss() noexcept;
     bool tick(double dtSeconds, const motion::MotionPolicy& policy) noexcept;

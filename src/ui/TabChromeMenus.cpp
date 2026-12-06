@@ -442,4 +442,165 @@ bool TabChromeMenus::showMenu(HWND hwnd,
     return false;
 }
 
+namespace {
+
+struct PromptDialogState {
+    bool done = false;
+    bool accepted = false;
+    std::wstring result;
+    HWND edit = nullptr;
+    HWND okBtn = nullptr;
+    HWND cancelBtn = nullptr;
+    HFONT font = nullptr;
+};
+
+LRESULT CALLBACK promptDialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<PromptDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        st = static_cast<PromptDialogState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return 0;
+    }
+    case WM_COMMAND:
+        if (st) {
+            const UINT id = LOWORD(wParam);
+            if (id == IDOK) {
+                const int len = st->edit ? GetWindowTextLengthW(st->edit) : 0;
+                if (len > 0) {
+                    st->result.resize(static_cast<size_t>(len));
+                    GetWindowTextW(st->edit, st->result.data(), len + 1);
+                }
+                st->accepted = true;
+                st->done = true;
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                st->accepted = false;
+                st->done = true;
+                return 0;
+            }
+        }
+        break;
+    case WM_CLOSE:
+        if (st) {
+            st->accepted = false;
+            st->done = true;
+        }
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+std::optional<std::string> TabChromeMenus::promptForText(HWND owner,
+                                                         std::wstring_view title,
+                                                         std::wstring_view promptLabel,
+                                                         std::string_view initialText) {
+    if (!owner) {
+        return std::nullopt;
+    }
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    constexpr wchar_t kClassName[] = L"SearchPromptTextDlg";
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = promptDialogWndProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.lpszClassName = kClassName;
+        if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            registered = true;
+        }
+    }
+
+    PromptDialogState st;
+    RECT ownerRc{};
+    GetWindowRect(owner, &ownerRc);
+    const int dlgW = 420;
+    const int dlgH = 152;
+    const int x = ownerRc.left + std::max(0, static_cast<int>(ownerRc.right - ownerRc.left - dlgW) / 2);
+    const int y = ownerRc.top + std::max(0, static_cast<int>(ownerRc.bottom - ownerRc.top - dlgH) / 2);
+
+    const std::wstring titleW(title);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kClassName, titleW.c_str(),
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, dlgW, dlgH, owner, nullptr, hInst, &st);
+    if (!dlg) {
+        return std::nullopt;
+    }
+
+    NONCLIENTMETRICSW ncm{sizeof(ncm)};
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+        st.font = CreateFontIndirectW(&ncm.lfMessageFont);
+    }
+    HFONT uiFont = st.font ? st.font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+    const std::wstring labelW(promptLabel);
+    HWND lbl = CreateWindowExW(0, L"STATIC", labelW.c_str(), WS_CHILD | WS_VISIBLE,
+                               16, 14, dlgW - 44, 20, dlg, nullptr, hInst, nullptr);
+    const std::wstring initW = textkit::utf8ToWide(initialText);
+    st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initW.c_str(),
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                              16, 38, dlgW - 44, 26, dlg, reinterpret_cast<HMENU>(1001), hInst, nullptr);
+    st.okBtn = CreateWindowExW(0, L"BUTTON", L"Subscribe",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                               dlgW - 196, 78, 86, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
+                               hInst, nullptr);
+    st.cancelBtn = CreateWindowExW(0, L"BUTTON", L"Cancel",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                   dlgW - 102, 78, 74, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
+                                   hInst, nullptr);
+    for (HWND child : {lbl, st.edit, st.okBtn, st.cancelBtn}) {
+        if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
+    }
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    if (st.edit) {
+        SetFocus(st.edit);
+        SendMessageW(st.edit, EM_SETSEL, 0, -1);
+    }
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_RETURN) {
+                SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+                continue;
+            }
+            if (msg.wParam == VK_ESCAPE) {
+                SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+                continue;
+            }
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    DestroyWindow(dlg);
+    if (st.font) {
+        DeleteObject(st.font);
+    }
+    if (!st.accepted) {
+        return std::nullopt;
+    }
+    std::string out = textkit::wideToUtf8(st.result);
+    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+    if (out.empty()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
 } // namespace search::ui

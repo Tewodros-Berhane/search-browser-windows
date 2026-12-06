@@ -147,6 +147,12 @@ public:
                          float dpiScale,
                          const std::vector<ChromeMenuEntry>& entries,
                          const ExecuteCallback& onExecute);
+
+    /// Lightweight native Win32 modal single-line prompt (used for Live Folder URL entry).
+    static std::optional<std::string> promptForText(HWND owner,
+                                                    std::wstring_view title,
+                                                    std::wstring_view promptLabel,
+                                                    std::string_view initialText = {});
 };
 
 } // namespace search::ui

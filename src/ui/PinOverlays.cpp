@@ -219,6 +219,19 @@ void PinPreviewOverlay::beginHover(const CardModel& model, const ChromeBox& anch
     pendingDelaySec_ = alreadyShown ? nextDelaySec : firstDelaySec;
 }
 
+void PinPreviewOverlay::updatePicture(uint64_t tabId,
+                                      std::shared_ptr<engine::KeptPicture> pic,
+                                      const ChromeBox& anchorScreenDip,
+                                      bool rightSideSidebar,
+                                      const PopoverSide::Rect& workAreaDip) {
+    if (model_.tabId != tabId || !pic) {
+        return;
+    }
+    model_.picture = std::move(pic);
+    const bool hasPic = !model_.isPrivate && model_.picture != nullptr;
+    cardRect_ = computeCardRect(anchorScreenDip, rightSideSidebar, hasPic, workAreaDip);
+}
+
 void PinPreviewOverlay::endHover() noexcept {
     pendingDelaySec_ = 0.0;
     if (visible_ && !fadingOut_) {

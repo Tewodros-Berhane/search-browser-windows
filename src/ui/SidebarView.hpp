@@ -108,6 +108,7 @@ struct SidebarSnapshot {
     std::vector<SidebarFeedRow> feedItems;
     std::vector<models::TabGroup> tabGroups;
     std::vector<SidebarTabItem> looseAndGroupedTabs;
+    std::unordered_map<std::string, int> groupShortcutNumbers;
     size_t ghostCount = 0;
     float playerHeightDip = -1.0f; // `< 0` keeps shell reserve; `>= 0` sets dynamic player height.
 };
@@ -142,6 +143,7 @@ public:
         IconTile,
         IconTileClose,
         IconTileSpeaker,
+        NewTabRow,
         FootProfile,
         FootSpaceDot,
         FootSpaceButton,
@@ -181,6 +183,7 @@ public:
         ChromeBox chevronRect;
         ChromeBox textRect;
         bool hovered = false;
+        bool isDropTarget = false;
         bool editing = false;
     };
 
@@ -222,6 +225,7 @@ public:
         float visibleScrollBottom = 0.0f;
         std::optional<ChromeBox> activeRowRect;
         std::optional<ChromeBox> folderDropIndicatorLine;
+        std::optional<ChromeBox> tabDropIndicatorLine;
         std::optional<ChromeBox> edgeGripRect;
         bool edgeGripLit = false;
 
@@ -246,6 +250,8 @@ public:
         std::vector<bool> iconGroupBracketsCollapsed;
         TabGroupView::KeepLineLayout keepLine;
         std::vector<RenderedRow> rows;
+        ChromeBox newTabRowRect;
+        bool newTabRowHovered = false;
         std::vector<RenderedFootButton> footButtons;
         std::vector<HitTarget> hits; // Paint order; inspect in reverse for nested hit priority
 
@@ -338,7 +344,7 @@ public:
     HitTarget hitTest(float xDip, float yDip) const noexcept;
     bool onMouseMove(float xDip, float yDip, const core::Preferences& prefs, const motion::MotionPolicy& policy,
                      bool leftMouseDown = false, bool insideWindow = true,
-                     float windowW = 0.0f, float windowH = 0.0f);
+                     float windowW = 0.0f, float windowH = 0.0f, bool keepPeekOpen = false);
     bool onLeftDown(float xDip, float yDip, bool doubleClick, bool shiftHeld, bool ctrlHeld,
                     core::Preferences& prefs);
     bool onLeftUp(float xDip, float yDip, core::Preferences& prefs);
@@ -388,6 +394,7 @@ private:
     std::string editStringId_;
 
     float scrollY_ = 0.0f;
+    uint64_t lastActiveTabId_ = 0;
     float lastHoverX_ = -1.0f;
     float lastHoverY_ = -1.0f;
     bool previousDoorsUp_ = false;

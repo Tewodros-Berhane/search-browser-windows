@@ -57,7 +57,7 @@ void InternalPageView::onPageActivated(const core::InternalPage& page) {
         clearSheetOpen_ = false;
         hoveredHitIndex_ = -1;
     }
-    huntField_.setFocused(false);
+    huntField_.setFocused(page.kind == core::InternalPageKind::Archive);
 }
 
 bool InternalPageView::tick(double dtSeconds, bool reducedMotion) {

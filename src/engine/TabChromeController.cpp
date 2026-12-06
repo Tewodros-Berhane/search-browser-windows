@@ -2059,7 +2059,16 @@ void TabChromeController::archiveAndCloseTab(uint64_t tabId, bool isParked) {
     if (isParked && hooks_.closeParkedTab) {
         hooks_.closeParkedTab(tabId);
     } else {
+        // Auto-close archives instead of pushing a Reopen Closed Tab ghost, while cleaning up empty groups.
+        const auto prevGroup = tab->groupId();
+        const bool wasActive = (tabManager_.activeTabId() == tabId);
+        leave(tabId);
+        const auto nextSel = wasActive ? pickBeforeTab(tabId, false) : std::nullopt;
         tabManager_.removeTabRow(tabId, false);
+        removeEmptyGroup(prevGroup);
+        if (wasActive && !tabManager_.tabs().empty()) {
+            tabManager_.selectTab(nextSel ? *nextSel : tabManager_.tabs().front()->id());
+        }
     }
 }
 

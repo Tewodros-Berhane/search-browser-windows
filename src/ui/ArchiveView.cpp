@@ -88,8 +88,9 @@ const ArchiveView::Layout& ArchiveView::computeLayout(float colLeftDip,
     }
 
     const size_t totalStored = archive ? archive->count() : 0;
+    const size_t shownCount = listed.size();
     out.footerRect = ChromeBox{colLeftDip + 4.0f, y, colRightDip - 4.0f, y + 30.0f};
-    out.footerText = std::to_string(totalStored) + (totalStored == 1 ? " tab" : " tabs") + " \xC2\xB7 kept for 30 days";
+    out.footerText = std::to_string(shownCount) + (shownCount == 1 ? " tab" : " tabs") + " \xC2\xB7 kept for 30 days";
     if (totalStored > 0) {
         out.clearButtonRect = ChromeBox{colRightDip - 74.0f, y + 2.0f, colRightDip - 4.0f, y + 28.0f};
         out.clearHovered = (hovered_.kind == HitKind::ClearButton);

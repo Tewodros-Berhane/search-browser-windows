@@ -784,7 +784,7 @@ void TabGroupView::renderHorizontalHeading(ID2D1DeviceContext* ctx,
         brush->SetColor(TabChromeDraw::toColor(greys.wash.resolve(isDark)));
         ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(item.headingRect), verticalCorner, verticalCorner),
                                   brush);
-    } else if (item.isHovered && item.group.collapsed) {
+    } else if (item.isHovered) {
         brush->SetColor(TabChromeDraw::toColor(greys.hover.resolve(isDark)));
         ctx->FillRoundedRectangle(D2D1::RoundedRect(TabChromeDraw::toD2D(item.headingRect), verticalCorner, verticalCorner),
                                   brush);

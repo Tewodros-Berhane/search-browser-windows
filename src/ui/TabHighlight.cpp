@@ -119,12 +119,17 @@ TabHighlightAppearance TabHighlightAppearance::resolve(bool liquidTabsPref, bool
     }
 
     if (isSelected) {
-        out.fill = greys.wash.resolve(isDark);
         if (liquid && !isDark) {
+            out.fill = design::RGBA{1.0f, 1.0f, 1.0f, 0.35f};
             out.border =
                 design::Palette::ink.resolve(false).withAlpha(design::HighlightTokens::liquidLightBorderAlpha);
             out.borderWidthDip = design::HighlightTokens::liquidLightBorderWidth;
-        } else if (!liquid) {
+        } else if (liquid && isDark) {
+            out.fill = design::Palette::ink.resolve(true).withAlpha(0.11f);
+            out.border = design::Palette::ink.resolve(true).withAlpha(0.14f);
+            out.borderWidthDip = design::HighlightTokens::liquidLightBorderWidth;
+        } else {
+            out.fill = greys.wash.resolve(isDark);
             out.border =
                 design::Palette::ink.resolve(isDark).withAlpha(design::HighlightTokens::selectionBorderAlpha);
             out.borderWidthDip = design::HighlightTokens::selectionBorderWidth;

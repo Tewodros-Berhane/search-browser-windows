@@ -137,9 +137,8 @@ ColumnPlan ColumnPlan::build(const std::vector<core::ChromeTabRef>& looseAndGrou
 
     for (const auto& g : groups) {
         auto it = grouped.find(g.id);
-        if (it == grouped.end() || it->second.empty()) continue;
         appendUnit(ColumnUnit::Kind::GroupHeading, g.id, g.id, design::Metrics::groupHeadingHeight);
-        if (!g.collapsed) {
+        if (!g.collapsed && it != grouped.end()) {
             for (const core::ChromeTabRef* t : it->second) {
                 const int sc = 1;
                 const float rowH = rowHeightDip * static_cast<float>(sc) + (sc > 1 ? 2.0f : 0.0f);

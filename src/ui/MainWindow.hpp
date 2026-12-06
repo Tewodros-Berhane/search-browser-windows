@@ -95,7 +95,7 @@ private:
     void stepAnimations();
     bool handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView = false);
     bool handleTabSwitcherKey(UINT vk, bool isRepeat, bool ctrl, bool shift, bool alt);
-    void commitTabSwitcher();
+    void commitTabSwitcher(std::optional<std::string_view> pickingId = std::nullopt);
     void cancelTabSwitcher();
     std::vector<SidebarSpaceItem> currentSpaces() const;
     void enqueueUiTask(std::function<void()> fn);
@@ -127,6 +127,7 @@ private:
     void showHelmContextMenu(bool isReload, bool isBack, float xDip, float yDip);
     void executeChromeMenuAction(const ChromeMenuEntry& chosen);
     void updateChromeHoverOverlays(float xDip, float yDip, bool leftButtonDown);
+    void triggerSwitcherCaptures();
     PopoverSide::Rect currentWorkAreaDip() const noexcept;
     double engineMonotonicSec() const noexcept;
     static void writeClipboardTextUtf8(HWND hwnd, std::string_view text);
@@ -226,6 +227,7 @@ private:
     LARGE_INTEGER engineLastTick_{};
     bool ctrlHeld_ = false;
     bool switcherCommittedOnCtrlUp_ = false;
+    std::unordered_map<std::string, std::shared_ptr<engine::KeptPicture>> switcherPreviews_;
 };
 
 } // namespace search::ui

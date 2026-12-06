@@ -271,6 +271,9 @@ bool MainWindow::create(HINSTANCE instance,
                 renderFrame();
             }
         };
+        hooks.onForgetLiveFolder = [this](std::string_view fid) {
+            if (liveFolders_) liveFolders_->forget(fid);
+        };
         tabChrome_->setHooks(std::move(hooks));
     }
     pins_->setOnChanged([this]() {
@@ -311,6 +314,10 @@ bool MainWindow::create(HINSTANCE instance,
     });
     omniboxCtrl_->setOnAsyncUpdated([this]() {
         renderFrame();
+    });
+    omniboxCtrl_->setGroupFoldAvailability([this]() -> std::pair<bool, bool> {
+        return tabChrome_ ? std::pair<bool, bool>{tabChrome_->canFoldAllGroups(), tabChrome_->canUnfoldAllGroups()}
+                          : std::pair<bool, bool>{false, false};
     });
 
     wireChromeCallbacks();
@@ -731,7 +738,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (sidebarView_.isEditing()) {
                         SetFocus(hwnd_);
                     }
-                    if (sidebarView_.isDragging()) {
+                    if (sidebarView_.isResizing()) {
                         SetCapture(hwnd_);
                         chromeCaptured_ = true;
                     }
@@ -744,10 +751,6 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (tabStripView_.onLeftDown(xDip, yDip, isDblClick, shift, ctrl, *prefs_)) {
                     if (tabStripView_.isEditing()) {
                         SetFocus(hwnd_);
-                    }
-                    if (tabStripView_.isDragging()) {
-                        SetCapture(hwnd_);
-                        chromeCaptured_ = true;
                     }
                     ensureAnimTimer();
                     renderFrame();
@@ -946,6 +949,9 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const float scale = dpiScaleFor(hwnd_);
         const float xDip = static_cast<float>(pt.x) / scale;
         const float yDip = static_cast<float>(pt.y) / scale;
+        if (pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending()) {
+            pinPreviewOverlay_.dismiss();
+        }
         if (folderPeekOverlay_.isVisible() && folderPeekOverlay_.onMouseWheel(xDip, yDip, delta)) {
             renderFrame();
             return 0;
@@ -1200,6 +1206,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (omniboxCtrl_ && omniboxCtrl_->isShowing()) {
             needRedraw |= omniboxOverlay_.onMouseMove(xDip, yDip, *omniboxCtrl_);
         }
+        const bool keepPeekOpen = folderPeekOverlay_.isVisible() && folderPeekOverlay_.panelRect().contains(xDip, yDip);
         if (!scrimBlocks && prefs_ && !fullScreen_.isPageFullScreen()) {
             if (effectiveSidebarMode()) {
                 if (sidebarOpen_ && playerCtrl_ && tabManager_ &&
@@ -1212,7 +1219,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const auto policy = currentMotionPolicy();
                 if (sidebarView_.onMouseMove(xDip, yDip, *prefs_, policy, leftDown, true,
                                              static_cast<float>(workArea.width),
-                                             static_cast<float>(workArea.height))) {
+                                             static_cast<float>(workArea.height), keepPeekOpen)) {
                     needRedraw = true;
                 }
                 syncFoldVisibilityChange();
@@ -1225,8 +1232,13 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 needRedraw |= tabStripView_.onMouseMove(xDip, yDip, leftDown);
             }
         }
+        if (!chromeCaptured_ && (sidebarView_.isDragging() || tabStripView_.isDragging())) {
+            SetCapture(hwnd_);
+            chromeCaptured_ = true;
+        }
         updateChromeHoverOverlays(xDip, yDip, leftDown);
-        const bool suppressPageMouse = scrimBlocks || chromeCaptured_ || sidebarView_.isDragging() || tabStripView_.isDragging();
+        const bool suppressPageMouse =
+            scrimBlocks || chromeCaptured_ || sidebarView_.isDragging() || tabStripView_.isDragging() || keepPeekOpen;
         if (!suppressPageMouse && hasBookmarksBarDip_ &&
             xDip >= lastBookmarksBarDip_.left && xDip <= lastBookmarksBarDip_.right &&
             yDip >= lastBookmarksBarDip_.top && yDip <= lastBookmarksBarDip_.bottom) {
@@ -1352,13 +1364,17 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         renderFrame();
         return 0;
 
-    case WM_KILLFOCUS:
+    case WM_KILLFOCUS: {
+        const bool wasCtrl = ctrlHeld_;
         ctrlHeld_ = false;
         if (tabChrome_ && tabChrome_->switcher().isActive()) {
             cancelTabSwitcher();
             renderFrame();
+        } else if (wasCtrl && prefs_ && prefs_->showsTabShortcuts()) {
+            renderFrame();
         }
         break;
+    }
 
     case WM_ACTIVATEAPP:
         if (wParam == TRUE && !core::Store::testing()) {
@@ -1401,6 +1417,11 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_KEYDOWN: {
         const UINT vk = static_cast<UINT>(wParam);
         const bool isRepeat = (lParam & (static_cast<LPARAM>(1) << 30)) != 0;
+        const bool isModifierKey = (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN);
+        if (!isModifierKey) {
+            if (pinPreviewOverlay_.isVisible() || pinPreviewOverlay_.isPending()) pinPreviewOverlay_.dismiss();
+            if (folderPeekOverlay_.isVisible()) folderPeekOverlay_.dismiss();
+        }
         if (handleShortcutKey(vk, isRepeat)) {
             return 0;
         }
@@ -1605,6 +1626,9 @@ LRESULT MainWindow::handleHitTest(LPARAM lParam) const {
         const CaptionButton btn = CaptionButtons::hitTest(layout, xDip, yDip);
         if (btn != CaptionButton::None) {
             return CaptionButtons::toNcHitTest(btn);
+        }
+        if (folderPeekOverlay_.isVisible() && folderPeekOverlay_.panelRect().contains(xDip, yDip)) {
+            return HTCLIENT;
         }
         if (hasLogoDip_ &&
             xDip >= lastLogoDip_.left && xDip <= lastLogoDip_.right &&
@@ -1989,6 +2013,19 @@ void MainWindow::renderFrame() {
                 }
             }
         }
+        if (prefs_ && prefs_->showsLoadingLine() && tabManager_) {
+            if (const auto* loadingTab = tabManager_->activeTab(); loadingTab && loadingTab->isLoading()) {
+                const float prog = static_cast<float>(std::clamp(loadingTab->loadingProgress(), 0.05, 1.0));
+                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> loadBrush;
+                d2dContext_->CreateSolidColorBrush(toD2D(design::Palette::ink.resolve(isDark).withAlpha(0.32f)),
+                                                   &loadBrush);
+                if (loadBrush) {
+                    d2dContext_->FillRectangle(
+                        D2D1::RectF(cardLeft, cardTop, cardLeft + (cardRight - cardLeft) * prog, cardTop + 2.0f),
+                        loadBrush.Get());
+                }
+            }
+        }
     } else {
         if (hasLivePage) {
             d2dContext_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
@@ -2137,7 +2174,15 @@ void MainWindow::renderFrame() {
         folderPeekOverlay_.render(d2dContext_.Get(), dwriteFactory_.Get(), favicons_.get(), isDark);
     }
     if (tabChrome_ && tabChrome_->switcher().isVisible() && tabManager_ && prefs_) {
-        const auto swEntries = TabSwitcherView::buildEntries(tabChrome_->switcher(), *tabManager_);
+        triggerSwitcherCaptures();
+        auto swEntries = TabSwitcherView::buildEntries(tabChrome_->switcher(), *tabManager_);
+        for (auto& e : swEntries) {
+            if (!e.preview) {
+                if (const auto pit = switcherPreviews_.find(e.chromeId); pit != switcherPreviews_.end()) {
+                    e.preview = pit->second;
+                }
+            }
+        }
         tabSwitcherView_.render(d2dContext_.Get(), dwriteFactory_.Get(), tabChrome_->switcher(), *prefs_,
                                 swEntries, favicons_.get(), motionPolicy, isDark);
     }
@@ -2605,9 +2650,29 @@ void MainWindow::executeAddressCommand(const core::AddressCommand& cmd) {
     } else if (cmd.id == "file.newPrivateTab") {
         tabManager_->newTab("", {.select = true, .isPrivate = true});
     } else if (cmd.id == "file.closeTab") {
-        tabManager_->closeTab(tabManager_->activeTabId());
+        if (tabChrome_) tabChrome_->closeTab(tabManager_->activeTabId());
+        else tabManager_->closeTab(tabManager_->activeTabId());
+        syncActiveTabMode();
     } else if (cmd.id == "file.reopen") {
-        tabManager_->reopenClosedTab();
+        if (tabChrome_) tabChrome_->reopen();
+        else tabManager_->reopenClosedTab();
+        syncActiveTabMode();
+    } else if (cmd.id == "file.closeWindow") {
+        if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        return;
+    } else if (cmd.id == "view.fold") {
+        toggleSidebar();
+        return;
+    } else if (cmd.id == "view.foldGroups") {
+        if (tabChrome_) tabChrome_->foldAllGroups(true);
+        syncActiveTabMode();
+    } else if (cmd.id == "view.unfoldGroups") {
+        if (tabChrome_) tabChrome_->foldAllGroups(false);
+        syncActiveTabMode();
+    } else if (cmd.id == "view.reload") {
+        tabManager_->reload(tabManager_->activeTabId(), false);
+    } else if (cmd.id == "view.reloadOrigin") {
+        tabManager_->reload(tabManager_->activeTabId(), true);
     } else if (cmd.id == "view.sidebar") {
         if (prefs_) {
             prefs_->setSidebar(!prefs_->sidebar());
@@ -2625,8 +2690,56 @@ void MainWindow::executeAddressCommand(const core::AddressCommand& cmd) {
         tabManager_->zoomOut(tabManager_->activeTabId());
     } else if (cmd.id == "view.zoomReset") {
         tabManager_->resetZoom(tabManager_->activeTabId());
+    } else if (cmd.id == "tabs.pin" || cmd.id == "tabs.pinRow") {
+        if (tabChrome_) {
+            const uint64_t tid = tabManager_->activeTabId();
+            const bool wantListed = (cmd.id == "tabs.pinRow");
+            if (const auto* act = tabManager_->findTab(tid)) {
+                if (act->isPinned() && (!wantListed || act->pinListed())) {
+                    tabChrome_->unpin(tid);
+                } else {
+                    tabChrome_->pin(tid, wantListed);
+                }
+            }
+            syncActiveTabMode();
+        }
+    } else if (cmd.id == "tabs.rename") {
+        if (const auto* act = tabManager_->activeTab()) {
+            if (effectiveSidebarMode() && sidebarOpen_) {
+                sidebarView_.beginRenameTab(act->id(), act->label());
+                if (hwnd_) SetFocus(hwnd_);
+            } else if (!effectiveSidebarMode()) {
+                tabStripView_.beginRenameTab(act->id(), act->label());
+                if (hwnd_) SetFocus(hwnd_);
+            }
+        }
+    } else if (cmd.id == "tabs.duplicate") {
+        if (tabChrome_) tabChrome_->duplicateTab(tabManager_->activeTabId());
+        syncActiveTabMode();
+    } else if (cmd.id == "tabs.copyAddress" || cmd.id == "tabs.copyMarkdown") {
+        if (const auto* act = tabManager_->activeTab()) {
+            const std::string url = act->internalPage() ? act->internalPage()->url : act->url();
+            if (!url.empty()) {
+                const std::string out = (cmd.id == "tabs.copyMarkdown") ? ("[" + act->label() + "](" + url + ")") : url;
+                writeClipboardTextUtf8(hwnd_, out);
+            }
+        }
+    } else if (cmd.id == "tabs.pasteAndGo") {
+        const std::string clip = TabChromeMenus::readClipboardTextUtf8(hwnd_);
+        if (TabChromeMenus::isPasteableAddress(clip)) {
+            openUrlFromChrome(clip, false, true);
+        }
     } else if (cmd.id == "tabs.mute") {
         tabManager_->toggleMute(tabManager_->activeTabId());
+    } else if (cmd.id == "tabs.closeOthers") {
+        if (tabChrome_) tabChrome_->closeOtherTabs(tabManager_->activeTabId());
+        syncActiveTabMode();
+    } else if (cmd.id == "tabs.next") {
+        tabManager_->selectRelative(1);
+        syncActiveTabMode();
+    } else if (cmd.id == "tabs.previous") {
+        tabManager_->selectRelative(-1);
+        syncActiveTabMode();
     } else if (cmd.id == "bookmarks.add" && bookmarks_) {
         if (const auto* act = tabManager_->activeTab(); act && !act->isBlank() && core::History::isWeb(act->url())) {
             bookmarks_->addCurrent(act->label(), act->url());
@@ -3170,11 +3283,15 @@ void MainWindow::wireChromeCallbacks() {
         }
         renderFrame();
     };
-    pv.onPutAway = [this](uint64_t tid) { closeTabFromChrome(tid); };
+    pv.onPutAway = [this](uint64_t tid) {
+        if (playerCtrl_) playerCtrl_->handPause(tid);
+        ensureAnimTimer();
+        renderFrame();
+    };
     playerView_.setCallbacks(std::move(pv));
 
     TabSwitcherView::Callbacks sw;
-    sw.onPick = [this](std::string_view) { commitTabSwitcher(); };
+    sw.onPick = [this](std::string_view cid) { commitTabSwitcher(cid); };
     sw.onCancel = [this]() { cancelTabSwitcher(); };
     tabSwitcherView_.setCallbacks(std::move(sw));
 }
@@ -3205,6 +3322,14 @@ void MainWindow::handleTabDroppedFromChrome(uint64_t draggedTabId, float xDip, f
                 renderFrame();
                 return;
             }
+        } else if (layout.pinSquares.empty() && layout.dropZoneRect.top > design::Metrics::stripCompact &&
+                   yDip <= layout.dropZoneRect.top) {
+            if (dragged->isPinned() || tabChrome_->pinsByDrag(draggedTabId)) {
+                tabChrome_->pinDropped(draggedTabId, false, 0);
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
         }
 
         // Folder heading drop
@@ -3221,7 +3346,7 @@ void MainWindow::handleTabDroppedFromChrome(uint64_t draggedTabId, float xDip, f
             }
         }
 
-        // Group heading / band drop via TabChromeState::resolveGroupDrop
+        // Group heading / band drop
         std::optional<std::string_view> hitGroupHeadingId;
         for (const auto& gh : layout.groupHeadings) {
             if (gh.headingRect.contains(xDip, yDip)) {
@@ -3245,12 +3370,14 @@ void MainWindow::handleTabDroppedFromChrome(uint64_t draggedTabId, float xDip, f
                 } else if (tabChrome_->pinsByDrag(draggedTabId)) {
                     size_t idx = 0;
                     for (const auto& item : layout.rows) {
-                        if (!item.isListedPin) break;
+                        if (!item.isListedPin) continue;
                         if (item.tab.tabId == rr.tab.tabId) {
                             if (after) ++idx;
                             break;
                         }
-                        ++idx;
+                        if (item.tab.pinFolderId == rr.tab.pinFolderId) {
+                            ++idx;
+                        }
                     }
                     tabChrome_->pinDropped(draggedTabId, true, idx, rr.tab.pinFolderId);
                 }
@@ -3289,7 +3416,10 @@ void MainWindow::handleTabDroppedFromChrome(uint64_t draggedTabId, float xDip, f
             } else if (dragged->isPinned()) {
                 tabChrome_->unpinDropped(draggedTabId, tabManager_->tabs().size());
             } else if (dragged->groupId().has_value()) {
-                tabChrome_->moveOutOfGroup(carried, std::nullopt);
+                const auto leaving = TabGroupView::resolveGroupLeavingDrop(
+                    xDip, yDip, layout.looseDropFrames, layout.groupDropFrames, tabChrome_->tabGroups(),
+                    dragged->chromeId(), true);
+                tabChrome_->moveOutOfGroup(carried, leaving ? leaving->beforeTabId : std::nullopt);
             } else {
                 tabChrome_->moveLooseTabs(carried, std::nullopt, true);
             }
@@ -3340,6 +3470,31 @@ void MainWindow::handleTabDroppedFromChrome(uint64_t draggedTabId, float xDip, f
         renderFrame();
         return;
     }
+    if (stripLayout.scrollViewportRect.contains(xDip, yDip)) {
+        if (const auto destGrp = TabGroupView::resolveGroupDrop(
+                xDip, yDip, stripLayout.groupDropFrames, tabChrome_->tabGroups(), dragged->chromeId(), false)) {
+            tabChrome_->moveToGroup(carried, destGrp->groupId, destGrp->memberId, destGrp->after,
+                                    dragged->isPairedOff());
+            syncActiveTabMode();
+            renderFrame();
+            return;
+        }
+        if (dragged->groupId().has_value()) {
+            if (const auto leaving = TabGroupView::resolveGroupLeavingDrop(
+                    xDip, yDip, stripLayout.looseDropFrames, stripLayout.groupDropFrames, tabChrome_->tabGroups(),
+                    dragged->chromeId(), false)) {
+                tabChrome_->moveOutOfGroup(carried, leaving->beforeTabId);
+                syncActiveTabMode();
+                renderFrame();
+                return;
+            }
+        }
+        if (dragged->isPinned()) {
+            tabChrome_->unpinDropped(draggedTabId, tabManager_->tabs().size());
+            syncActiveTabMode();
+            renderFrame();
+        }
+    }
 }
 
 void MainWindow::showColumnContextMenu(float xDip, float yDip) {
@@ -3379,9 +3534,15 @@ void MainWindow::handleSidebarContextMenu(const SidebarView::HitTarget& target, 
     using K = SidebarView::HitKind;
     switch (target.kind) {
     case K::PinSquare:
+    case K::PinSquareSpeaker:
     case K::ListedPinRow:
+    case K::PinReturnHome:
     case K::LooseRow:
+    case K::RowCloseButton:
+    case K::RowSpeakerButton:
     case K::IconTile:
+    case K::IconTileClose:
+    case K::IconTileSpeaker:
         showTabContextMenu(target.tabId, false, xDip, yDip);
         return;
     case K::PinFolderHeading:
@@ -3417,6 +3578,12 @@ void MainWindow::handleSidebarContextMenu(const SidebarView::HitTarget& target, 
     case K::HelmReload:
         showHelmContextMenu(true, false, xDip, yDip);
         return;
+    case K::LogoHome:
+    case K::AddressBar:
+    case K::SiteCardButton:
+    case K::KeepLineClear:
+    case K::NewTabRow:
+    case K::ResizeEdge:
     case K::DragStrip:
     case K::FoldDoor:
     case K::FootProfile:
@@ -3438,7 +3605,10 @@ void MainWindow::handleTabStripContextMenu(const TabStripView::HitTarget& target
     using K = TabStripView::HitKind;
     switch (target.kind) {
     case K::PinnedTab:
+    case K::PinnedSpeaker:
     case K::TabPill:
+    case K::TabCloseButton:
+    case K::TabSpeakerButton:
         showTabContextMenu(target.tabId, true, xDip, yDip);
         return;
     case K::GroupHeading:
@@ -3459,8 +3629,17 @@ void MainWindow::handleTabStripContextMenu(const TabStripView::HitTarget& target
     case K::HelmReload:
         showHelmContextMenu(true, false, xDip, yDip);
         return;
-    case K::DragStrip:
     case K::NewTabPlus:
+        if (tabManager_ && prefs_) {
+            const auto entries = TabChromeMenus::buildRecentlyClosedMenu(tabManager_->closedTabGhosts(), *prefs_);
+            TabChromeMenus::showMenu(hwnd_, xDip, yDip, dpiScaleFor(hwnd_), entries,
+                                     [this](const ChromeMenuEntry& chosen) { executeChromeMenuAction(chosen); });
+        }
+        return;
+    case K::LogoHome:
+    case K::AddressBar:
+    case K::SiteCardButton:
+    case K::DragStrip:
     case K::None:
         showColumnContextMenu(xDip, yDip);
         return;
@@ -3474,10 +3653,38 @@ void MainWindow::executeChromeMenuAction(const ChromeMenuEntry& chosen) {
     using A = ChromeMenuAction;
     const uint64_t tid = chosen.tabId != 0 ? chosen.tabId : tabManager_->activeTabId();
     const bool sidebarVisible = effectiveSidebarMode() && sidebarOpen_;
-    const bool pickedGroup = !tabChrome_->selectedChromeIds().empty();
+    const auto* anchorTab = tabManager_->findTab(tid);
+    const std::vector<std::string> carried =
+        anchorTab ? tabChrome_->carriedChromeIds(anchorTab->chromeId()) : std::vector<std::string>{};
+    const bool pickedGroup = (carried.size() > 1);
     const auto openInternal = [this](std::string_view url) {
         if (const auto ip = core::InternalPage::parse(url)) {
             tabManager_->openInternalPage(*ip, false);
+        }
+    };
+    const auto createLiveFolder = [this, sidebarVisible](std::optional<std::string_view> parentId) {
+        if (!pinFolders_ || !tabChrome_) return;
+        const auto rawFeed = TabChromeMenus::promptForText(
+            hwnd_, L"New Live Folder", L"RSS, Atom, or JSON Feed URL:");
+        if (!rawFeed.has_value()) return;
+        const auto validUrl = core::Address::url(core::Fuzzy::trimWhitespace(*rawFeed));
+        if (!validUrl.has_value()) return;
+        if (const auto fid = tabChrome_->newPinFolder("Live Folder", parentId)) {
+            auto folders = pinFolders_->spaceFolders(activeSpaceId_);
+            for (auto& f : folders) {
+                if (f.id == *fid) {
+                    f.feed = *validUrl;
+                    break;
+                }
+            }
+            pinFolders_->set(activeSpaceId_, std::move(folders), true);
+            if (liveFolders_) {
+                liveFolders_->refreshFolder(activeSpaceId_, *fid);
+            }
+            if (sidebarVisible) {
+                sidebarView_.beginRenameFolder(*fid, "Live Folder");
+                if (hwnd_) SetFocus(hwnd_);
+            }
         }
     };
 
@@ -3491,9 +3698,7 @@ void MainWindow::executeChromeMenuAction(const ChromeMenuEntry& chosen) {
         }
         break;
     case A::NewLiveFolder:
-        if (const auto fid = tabChrome_->newPinFolder("New Live Folder")) {
-            if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Live Folder");
-        }
+        createLiveFolder(std::nullopt);
         break;
     case A::PasteAndGo: {
         const std::string clip = TabChromeMenus::readClipboardTextUtf8(hwnd_);
@@ -3533,30 +3738,30 @@ void MainWindow::executeChromeMenuAction(const ChromeMenuEntry& chosen) {
     case A::GroupNewWithTab: {
         std::vector<uint64_t> ids;
         if (pickedGroup) {
-            for (const auto& cid : tabChrome_->pickedChromeIds()) {
+            for (const auto& cid : carried) {
                 if (const auto* t = tabManager_->findTabByChromeId(cid)) ids.push_back(t->id());
             }
             tabChrome_->clearSelection();
         } else if (tid != 0) {
             ids.push_back(tid);
         }
-        if (const auto gid = tabChrome_->addTabGroup("Group", ids)) {
-            if (sidebarVisible) sidebarView_.beginRenameGroup(*gid, "Group");
-            else if (!effectiveSidebarMode()) tabStripView_.beginRenameGroup(*gid, "Group");
+        if (const auto gid = tabChrome_->addTabGroup("", ids)) {
+            const auto* grp = tabChrome_->findTabGroup(*gid);
+            const std::string initName = grp ? grp->name : "Group";
+            if (sidebarVisible) sidebarView_.beginRenameGroup(*gid, initName);
+            else if (!effectiveSidebarMode()) tabStripView_.beginRenameGroup(*gid, initName);
         }
         break;
     }
     case A::GroupAddTabToExisting: {
-        std::vector<std::string> carried;
-        if (pickedGroup) carried = tabChrome_->pickedChromeIds();
-        else if (const auto* t = tabManager_->findTab(tid)) carried.push_back(t->chromeId());
         tabChrome_->clearSelection();
         tabChrome_->moveToGroup(carried, chosen.targetId);
         break;
     }
     case A::GroupRemoveTab: {
-        if (const auto* t = tabManager_->findTab(tid)) {
-            tabChrome_->moveOutOfGroup({t->chromeId()}, std::nullopt);
+        if (!carried.empty()) {
+            tabChrome_->clearSelection();
+            tabChrome_->moveOutOfGroup(carried, std::nullopt);
         }
         break;
     }
@@ -3635,10 +3840,11 @@ void MainWindow::executeChromeMenuAction(const ChromeMenuEntry& chosen) {
         break;
     }
     case A::NewFolderWithPins: {
-        std::optional<uint64_t> firstPin = tid != 0 ? std::optional<uint64_t>(tid) : std::nullopt;
+        const std::optional<uint64_t> firstPin =
+            (!pickedGroup && tid != 0) ? std::optional<uint64_t>(tid) : std::nullopt;
         if (const auto fid = tabChrome_->newPinFolder("New Folder", std::nullopt, firstPin)) {
             if (pickedGroup) {
-                tabChrome_->movePins(tabChrome_->pickedChromeIds(), *fid, std::nullopt, false);
+                tabChrome_->movePins(carried, *fid, std::nullopt, false);
                 tabChrome_->clearSelection();
             }
             if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Folder");
@@ -3757,9 +3963,7 @@ void MainWindow::executeChromeMenuAction(const ChromeMenuEntry& chosen) {
         }
         break;
     case A::NewLiveFolderInside:
-        if (const auto fid = tabChrome_->newPinFolder("New Live Folder", chosen.targetId)) {
-            if (sidebarVisible) sidebarView_.beginRenameFolder(*fid, "New Live Folder");
-        }
+        createLiveFolder(chosen.targetId);
         break;
     case A::MoveFolderToTop:
         tabChrome_->movePinFolder(chosen.targetId, core::PinTree::FolderPlace{std::nullopt, std::nullopt});
@@ -3883,16 +4087,7 @@ void MainWindow::updateChromeHoverOverlays(float xDip, float yDip, bool leftButt
                                         return;
                                     }
                                     if (const auto* tt = tabManager_->findTab(tid)) {
-                                        PinPreviewOverlay::CardModel m;
-                                        m.tabId = tt->id();
-                                        m.title = tt->label();
-                                        m.url = TabChromeDraw::formatAtRestText(tt->url());
-                                        m.isPrivate = tt->isPrivate();
-                                        m.asleep = tt->isAsleep();
-                                        m.picture = pic;
-                                        m.unreadGlance =
-                                            PinPreviewOverlay::glanceUnread(tt->title(), tt->url(), tt->isAsleep());
-                                        pinPreviewOverlay_.beginHover(m, anchor, rightSide, workArea);
+                                        pinPreviewOverlay_.updatePicture(tt->id(), pic, anchor, rightSide, workArea);
                                         renderFrame();
                                     }
                                 });
@@ -3968,11 +4163,55 @@ std::vector<SidebarSpaceItem> MainWindow::currentSpaces() const {
     };
 }
 
-void MainWindow::commitTabSwitcher() {
+void MainWindow::triggerSwitcherCaptures() {
+    if (!tabChrome_ || !tabManager_ || !tabChrome_->switcher().isVisible()) return;
+    auto& sw = tabChrome_->switcher();
+    const auto* act = tabManager_->activeTab();
+    const std::optional<std::string_view> actId = act ? std::optional<std::string_view>(act->chromeId()) : std::nullopt;
+    auto addressOf = [this](std::string_view cid) -> std::optional<std::string> {
+        if (const auto* t = tabManager_->findTabByChromeId(cid)) {
+            if (t->internalPage()) return t->internalPage()->url;
+            if (!t->url().empty()) return t->url();
+        }
+        return std::nullopt;
+    };
+    auto isAsleepFn = [this](std::string_view cid) -> bool {
+        const auto* t = tabManager_->findTabByChromeId(cid);
+        return t ? t->isAsleep() : true;
+    };
+    auto hasKeptFn = [this](std::string_view cid) -> bool {
+        if (switcherPreviews_.contains(std::string(cid))) return true;
+        const auto* t = tabManager_->findTabByChromeId(cid);
+        return t && t->cachedPreview() != nullptr;
+    };
+    const auto plan = sw.buildCapturePlan(actId, addressOf, isAsleepFn, hasKeptFn);
+    const uint64_t gen = sw.generation();
+    for (const auto& req : plan) {
+        const auto* t = tabManager_->findTabByChromeId(req.tabId);
+        if (!t || t->isAsleep() || !t->hasWebView()) continue;
+        const std::string addr = t->internalPage() ? t->internalPage()->url : t->url();
+        tabManager_->captureTabPreview(
+            t->id(),
+            [this, cid = req.tabId, addr, gen](std::shared_ptr<engine::KeptPicture> pic) {
+                enqueueUiTask([this, cid, addr, gen, pic = std::move(pic)]() {
+                    if (!pic || !tabChrome_) return;
+                    auto& swRef = tabChrome_->switcher();
+                    if (!swRef.isActive() || swRef.generation() != gen) return;
+                    switcherPreviews_[cid] = pic;
+                    swRef.cachePreview(cid, addr, reinterpret_cast<uintptr_t>(pic.get()), gen);
+                    if (swRef.isVisible()) renderFrame();
+                });
+            },
+            440);
+    }
+}
+
+void MainWindow::commitTabSwitcher(std::optional<std::string_view> pickingId) {
     if (!tabChrome_ || !tabChrome_->switcher().isActive()) {
         return;
     }
-    const auto pickedChromeId = tabChrome_->switcher().finish();
+    const auto pickedChromeId = tabChrome_->switcher().finish(pickingId);
+    switcherPreviews_.clear();
     tabSwitcherView_.resetCaches();
     if (pickedChromeId.has_value() && tabManager_) {
         if (const auto* tab = tabManager_->findTabByChromeId(*pickedChromeId)) {
@@ -3988,6 +4227,7 @@ void MainWindow::cancelTabSwitcher() {
         return;
     }
     tabChrome_->switcher().cancel();
+    switcherPreviews_.clear();
     tabSwitcherView_.resetCaches();
     renderFrame();
 }
@@ -4030,9 +4270,11 @@ bool MainWindow::handleTabSwitcherKey(UINT vk, bool isRepeat, bool ctrl, bool sh
     }
 
     if (prefs_ && prefs_->switcherKeys() && ctrl && !shift && !alt && !isRepeat && vk <= 0x7F) {
-        if (const auto action = core::TabSwitcher::keyActionForKey(static_cast<char>(vk), false)) {
-            if (const auto sel = sw.selectedId(); sel.has_value() && tabManager_) {
-                if (const auto* t = tabManager_->findTabByChromeId(*sel)) {
+        if (const auto sel = sw.selectedId(); sel.has_value() && tabManager_) {
+            const auto& moons = sw.moons();
+            const bool selectedIsMoon = (std::find(moons.begin(), moons.end(), *sel) != moons.end());
+            if (const auto action = core::TabSwitcher::keyActionForKey(static_cast<char>(vk), selectedIsMoon)) {
+                if (auto* t = tabManager_->findTabByChromeId(*sel)) {
                     const uint64_t tid = t->id();
                     if (*action == core::TabSwitcher::KeyAction::Close) {
                         tabChrome_->closeTab(tid);
@@ -4046,6 +4288,9 @@ bool MainWindow::handleTabSwitcherKey(UINT vk, bool isRepeat, bool ctrl, bool sh
                         tabManager_->reload(tid);
                     } else if (*action == core::TabSwitcher::KeyAction::Mute) {
                         tabManager_->toggleMute(tid);
+                    } else if (*action == core::TabSwitcher::KeyAction::Keep) {
+                        t->setKeepsake(!t->keepsake());
+                        tabManager_->notifyTabUpdatedPublic(*t);
                     }
                     renderFrame();
                     return true;
@@ -4066,8 +4311,10 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView) {
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
-    if (ctrl != ctrlHeld_) {
-        ctrlHeld_ = ctrl;
+    const bool switcherActive = (tabChrome_ && tabChrome_->switcher().isActive());
+    const bool nextCtrlHeld = ctrl && !switcherActive;
+    if (nextCtrlHeld != ctrlHeld_) {
+        ctrlHeld_ = nextCtrlHeld;
         if (prefs_ && prefs_->showsTabShortcuts()) {
             renderFrame();
         }
@@ -4233,20 +4480,11 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView) {
     }
     if (ctrl && shift && vk == 'C') {
         if (tabManager_) {
-            if (const auto* act = tabManager_->activeTab(); act && !act->url().empty() && OpenClipboard(hwnd_)) {
-                EmptyClipboard();
-                const std::wstring w = WindowTitle::utf8ToWide(act->url());
-                const SIZE_T bytes = (w.size() + 1) * sizeof(wchar_t);
-                if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-                    if (void* ptr = GlobalLock(mem)) {
-                        std::memcpy(ptr, w.c_str(), bytes);
-                        GlobalUnlock(mem);
-                        SetClipboardData(CF_UNICODETEXT, mem);
-                    } else {
-                        GlobalFree(mem);
-                    }
+            if (const auto* act = tabManager_->activeTab()) {
+                const std::string copyUrl = act->internalPage() ? act->internalPage()->url : act->url();
+                if (!copyUrl.empty()) {
+                    writeClipboardTextUtf8(hwnd_, copyUrl);
                 }
-                CloseClipboard();
             }
         }
         return true;
@@ -4310,6 +4548,22 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView) {
         return true;
     }
     if (ctrl && !shift && vk == 'W') {
+        if (omniboxCtrl_ && omniboxCtrl_->isShowing() && tabManager_ && tabManager_->activeTab() &&
+            !tabManager_->activeTab()->isBlank()) {
+            omniboxCtrl_->dismiss();
+            omniboxOverlay_.setFocused(false);
+            if (auto* host = tabManager_->activeHost()) {
+                host->moveFocus(true);
+            }
+            renderFrame();
+            return true;
+        }
+        if (tabChrome_ && !tabChrome_->selectedChromeIds().empty()) {
+            tabChrome_->closePickedTabs();
+            syncActiveTabMode();
+            renderFrame();
+            return true;
+        }
         if (tabChrome_ && tabManager_) {
             tabChrome_->closeTab(tabManager_->activeTabId());
             syncActiveTabMode();
@@ -4347,16 +4601,30 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView) {
         if (tabManager_) tabManager_->resetZoom(tabManager_->activeTabId());
         return true;
     }
+    if (ctrl && alt && !shift && (vk == VK_OEM_4 || vk == VK_OEM_6)) {
+        if (tabManager_) {
+            tabManager_->selectRelative(vk == VK_OEM_4 ? -1 : 1);
+            syncActiveTabMode();
+            renderFrame();
+        }
+        return true;
+    }
     if (ctrl && !alt && vk == VK_TAB) {
         if (isRepeat && (!tabChrome_ || !tabChrome_->switcher().isActive())) {
             return true;
         }
         const bool modalBlocked = homeView_.editor().open || omniOverlayActive || internalPageView_.isClearingModalOpen();
         if (tabChrome_ && tabManager_ && !modalBlocked) {
+            ctrlHeld_ = false;
             std::vector<std::string> rowIds;
             const auto refs = tabChrome_->chromeRefs();
             rowIds.reserve(refs.size());
             for (const auto& r : refs) {
+                const auto* t = tabManager_->findTabByChromeId(r.id);
+                if (!t) continue;
+                if (t->isPinned() && prefs_ && prefs_->switcherLeavesOutPins()) continue;
+                if (t->isPinned() && t->isAsleep()) continue;
+                if (t->groupId().has_value() && t->isAsleep()) continue;
                 rowIds.push_back(r.id);
             }
             std::optional<std::string> curChromeId;
@@ -4376,18 +4644,19 @@ bool MainWindow::handleShortcutKey(UINT vk, bool isRepeat, bool fromWebView) {
         if (tabManager_) tabManager_->selectRelative(shift ? -1 : 1);
         return true;
     }
-    if (ctrl && !shift && !alt && vk >= '1' && vk <= '9') {
+    if (ctrl && !shift && !alt && ((vk >= '1' && vk <= '9') || (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9))) {
+        const size_t idx =
+            (vk >= VK_NUMPAD1) ? static_cast<size_t>(vk - VK_NUMPAD1) : static_cast<size_t>(vk - '1');
         if (tabChrome_) {
-            tabChrome_->selectShortcutIndex(static_cast<size_t>(vk - '1'));
+            tabChrome_->selectShortcutIndex(idx);
             syncActiveTabMode();
             renderFrame();
             return true;
         }
         if (tabManager_) {
-            const size_t idx = (vk == '9')
-                                   ? (tabManager_->tabs().empty() ? 0 : tabManager_->tabs().size() - 1)
-                                   : static_cast<size_t>(vk - '1');
-            tabManager_->selectIndex(idx);
+            const size_t fallbackIdx =
+                (idx == 8) ? (tabManager_->tabs().empty() ? 0 : tabManager_->tabs().size() - 1) : idx;
+            tabManager_->selectIndex(fallbackIdx);
         }
         return true;
     }

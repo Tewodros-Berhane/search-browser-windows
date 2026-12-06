@@ -1,3 +1,4 @@
+#include "core/AddressCommands.hpp"
 #include "core/Archive.hpp"
 #include "core/AtRest.hpp"
 #include "core/Bookmarks.hpp"
@@ -2266,7 +2267,8 @@ int testArchiveViewInternalPageAndChromeMenus() {
     Preferences prefs(store, tempDir);
     History history(tempDir / "history.json");
     Bookmarks bookmarks(tempDir / "bookmarks.json");
-    Archive archive(tempDir / "archive.json");
+    double fakeClockNow = 1000000.0;
+    Archive archive(tempDir / "archive.json", [&]() { return fakeClockNow; });
 
     // 1. ArchiveView empty states match Swift exact copy
     CHECK(ArchiveView::emptyStateMessage("foo", prefs) == "Nothing matches.");
@@ -2402,7 +2404,8 @@ int testG54bControllerAndChromeWiring() {
     prefs.setSidebar(true);
     Pins pins(tempDir / "pins.json");
     PinFolders folders(tempDir / "pin-folders.json");
-    Archive archive(tempDir / "archive.json");
+    double fakeClockNow = 1000000.0;
+    Archive archive(tempDir / "archive.json", [&]() { return fakeClockNow; });
 
     TabManager tm(prefs);
     TabChromeController chrome(tm, prefs, &pins, &folders, &archive);
@@ -2509,7 +2512,9 @@ int testMainChromeLayoutContract() {
         const auto& leftLayout = sb.computeLayout(1280.0f, 800.0f, prefs, sSnap);
         CHECK(leftLayout.shell.hasSidebar && leftLayout.isFrameSurface);
         CHECK(leftLayout.shell.sidebarHeaderFrame.top == 5.0f && leftLayout.shell.sidebarHeaderFrame.bottom == 31.0f);
-        CHECK(!leftLayout.rows.empty() && leftLayout.rows[0].rect.top == Metrics::stripCompact);
+        CHECK(!leftLayout.newTabRowRect.empty() && leftLayout.newTabRowRect.top == Metrics::stripCompact);
+        CHECK(!leftLayout.rows.empty() &&
+              std::abs(leftLayout.rows[0].rect.top - (leftLayout.newTabRowRect.bottom + Metrics::sideGap)) < 0.01f);
 
         const ChromeBox snapped = TabChromeDraw::snapBox(leftLayout.shell.sidebarFrame, dpi);
         CHECK(std::isfinite(snapped.width()) && snapped.width() > 0.0f);
@@ -2525,8 +2530,11 @@ int testMainChromeLayoutContract() {
         prefs.setDoorsUp(false);
         const auto& rightEmptyHeader = sb.computeLayout(1280.0f, 800.0f, prefs, sSnap);
         CHECK(rightEmptyHeader.shell.rightSide);
-        CHECK(!rightEmptyHeader.rows.empty());
-        CHECK(rightEmptyHeader.rows[0].rect.top == rightEmptyHeader.shell.sidebarHeaderFrame.top);
+        CHECK(!rightEmptyHeader.newTabRowRect.empty() &&
+              rightEmptyHeader.newTabRowRect.top == rightEmptyHeader.shell.sidebarHeaderFrame.top);
+        CHECK(!rightEmptyHeader.rows.empty() &&
+              std::abs(rightEmptyHeader.rows[0].rect.top - (rightEmptyHeader.newTabRowRect.bottom + Metrics::sideGap)) <
+                  0.01f);
         CHECK(rightEmptyHeader.shell.captionExclusion.right <= 1280.0f);
         prefs.setAddressLine(true);
 
@@ -2872,6 +2880,213 @@ int testScale400TabsScrollStressAndPerformanceBudget() {
     return 0;
 }
 
+int testG5ParityAuditFixes() {
+    using namespace search;
+    using namespace search::core;
+    using namespace search::engine;
+    using namespace search::ui;
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "search_g5_parity_audit_fixes";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    PrefsStore store(tempDir / "prefs.json");
+    Preferences prefs(store, tempDir);
+    double fakeClockNow = 1000000.0;
+    Archive archive(tempDir / "archive.json", [&]() { return fakeClockNow; });
+    Pins pins(tempDir / "pins.json");
+    PinFolders folders(tempDir / "pin-folders.json");
+
+    // 1. AddressCommands G5 coverage + availability gating + Ctrl+Shift+S shortcut label
+    {
+        AddressCommands::Availability avail{};
+        avail.commandBarEnabled = true;
+        avail.activeTabIsWeb = true;
+        avail.usesSpaces = false;
+        avail.archiveEnabled = false;
+        avail.showsPinRows = false;
+        avail.canFoldGroups = true;
+        avail.canUnfoldGroups = false;
+
+        CHECK(!AddressCommands::matching("archive", avail).has_value());
+        CHECK(AddressCommands::listed("pin tab as row", avail).empty());
+        CHECK(!AddressCommands::matching("new space", avail).has_value());
+        const auto foldGrp = AddressCommands::listed("fold all tab groups", avail);
+        CHECK(!foldGrp.empty() && foldGrp[0].id == "view.foldGroups");
+        CHECK(AddressCommands::listed("unfold all tab groups", avail).empty());
+
+        const auto sidebarCmd = AddressCommands::listed("toggle sidebar", avail);
+        CHECK(!sidebarCmd.empty() && sidebarCmd[0].id == "view.sidebar" && sidebarCmd[0].shortcut == "Ctrl+Shift+S");
+
+        avail.archiveEnabled = true;
+        avail.showsPinRows = true;
+        const auto archCmd = AddressCommands::matching("archive", avail);
+        CHECK(archCmd.has_value() && archCmd->id == "history.archive" && archCmd->internalUrl() == "search://archive");
+        CHECK(!AddressCommands::listed("pin tab as row", avail).empty());
+        CHECK(!AddressCommands::listed("duplicate tab", avail).empty());
+        CHECK(!AddressCommands::listed("copy as markdown link", avail).empty());
+    }
+
+    // 2. ArchiveView footer count reports filtered result count, not total archive count
+    {
+        archive.add("https://alpha.example.com", "Alpha Article", fakeClockNow - 200.0);
+        archive.add("https://beta.example.com", "Beta Docs", fakeClockNow - 100.0);
+        CHECK(archive.count() == 2);
+        ArchiveView av;
+        const auto& layAll = av.computeLayout(0.0f, 800.0f, 100.0f, "", &archive, prefs, fakeClockNow);
+        CHECK(layAll.footerText == "2 tabs \xC2\xB7 kept for 30 days");
+        const auto& layFiltered = av.computeLayout(0.0f, 800.0f, 100.0f, "alpha", &archive, prefs, fakeClockNow);
+        CHECK(layFiltered.footerText == "1 tab \xC2\xB7 kept for 30 days");
+    }
+
+    // 3. Auto-close sweep archives expired ungrouped tab without ClosedTabGhost while protecting grouped tab
+    {
+        TabManager tm(prefs);
+        TabChromeController chrome(tm, prefs, &pins, &folders, &archive);
+        prefs.setTabLife(design::TabLife::Day);
+        const uint64_t t1 = tm.newTab("https://expire-one.example", {.select = false});
+        const uint64_t t2 = tm.newTab("https://keep-two.example", {.select = true});
+        const uint64_t t3 = tm.newTab("https://grouped-keep.example", {.select = false});
+        if (auto* mt1 = tm.findTab(t1)) {
+            mt1->touchWall(fakeClockNow - 90000.0);
+            mt1->setLetGoWallUnix(fakeClockNow - 90000.0);
+        }
+        if (auto* mt2 = tm.findTab(t2)) {
+            mt2->touchWall(fakeClockNow);
+            mt2->setLetGoWallUnix(fakeClockNow);
+        }
+        const auto gid = chrome.addTabGroup("SoloGroup", {t3});
+        CHECK(gid.has_value());
+        if (auto* mt3 = tm.findTab(t3)) {
+            mt3->touchWall(fakeClockNow - 90000.0);
+            mt3->setLetGoWallUnix(fakeClockNow - 90000.0);
+        }
+        chrome.setNowUnixProvider([&]() { return fakeClockNow; });
+        chrome.sweepAutoClose();
+        CHECK(tm.findTab(t1) == nullptr);
+        CHECK(tm.findTab(t2) != nullptr);
+        CHECK(tm.findTab(t3) != nullptr);
+        CHECK(tm.closedTabGhosts().empty());
+        CHECK(!archive.listed("expire-one", fakeClockNow).empty());
+    }
+
+    // 4. TabHighlight Light & Dark liquid glass contrast
+    {
+        motion::MotionPolicy mp;
+        const auto lightApp = TabHighlightAppearance::resolve(true, false, false, true, false, false, false, mp);
+        CHECK(lightApp.useLiquidGlass);
+        CHECK(lightApp.fill.a >= 0.30f && lightApp.lightTint.a >= 0.06f);
+        const auto darkApp = TabHighlightAppearance::resolve(true, true, false, true, false, false, false, mp);
+        CHECK(darkApp.useLiquidGlass);
+        CHECK(darkApp.borderWidthDip >= 0.45f && darkApp.border.a > 0.0f && darkApp.fill.a >= 0.10f);
+    }
+
+    // 5. SidebarView: full DragStrip background hit, collapsed group shortcutNumber, sleeping pin no-close
+    {
+        TabManager tm(prefs);
+        TabChromeController chrome(tm, prefs, &pins, &folders, &archive);
+        prefs.setSidebar(true);
+        prefs.setShowsTabShortcuts(true);
+        const uint64_t pinId = tm.newTab("https://pin.example", {.select = false});
+        chrome.pin(pinId, true);
+        tm.sleepTabNow(pinId);
+        const uint64_t gTab = tm.newTab("https://grp.example", {.select = false});
+        const auto gid = chrome.addTabGroup("CollapsedGrp", {gTab});
+        CHECK(gid.has_value());
+        chrome.setTabGroupCollapsed(*gid, true);
+        tm.newTab("https://open.example", {.select = true});
+
+        SidebarView sb;
+        const auto snap = SidebarView::buildSnapshot(tm, chrome, prefs, folders, nullptr, {}, false, false, false, false, true);
+        const auto& lay = sb.computeLayout(1200.0f, 800.0f, prefs, snap);
+        CHECK(sb.hitTest(lay.dragStripRect.midX(), lay.dropZoneRect.midY()).kind == SidebarView::HitKind::DragStrip);
+        bool sawGroupShortcut = false;
+        for (const auto& gh : lay.groupHeadings) {
+            if (gh.group.id == *gid && gh.shortcutNumber.has_value()) sawGroupShortcut = true;
+        }
+        CHECK(sawGroupShortcut);
+        for (const auto& rr : lay.rows) {
+            if (rr.tab.tabId == pinId) CHECK(!rr.tab.showClose);
+        }
+
+        // Visible `+ New tab` row below tabs in both full sidebar and icons-only column
+        int newTabClicks = 0;
+        SidebarView::Callbacks sbCb;
+        sbCb.onNewTab = [&]() { ++newTabClicks; };
+        sb.setCallbacks(std::move(sbCb));
+        CHECK(!lay.newTabRowRect.empty());
+        CHECK(sb.hitTest(lay.newTabRowRect.midX(), lay.newTabRowRect.midY()).kind == SidebarView::HitKind::NewTabRow);
+        CHECK(sb.onLeftDown(lay.newTabRowRect.midX(), lay.newTabRowRect.midY(), false, false, false, prefs));
+        CHECK(newTabClicks == 1);
+
+        prefs.setSideIcons(true);
+        SidebarView iconSb;
+        SidebarView::Callbacks iconCb;
+        iconCb.onNewTab = [&]() { ++newTabClicks; };
+        iconSb.setCallbacks(std::move(iconCb));
+        const auto iconSnap =
+            SidebarView::buildSnapshot(tm, chrome, prefs, folders, nullptr, {}, false, false, false, false, false);
+        const auto& iconLay = iconSb.computeLayout(1200.0f, 800.0f, prefs, iconSnap);
+        CHECK(iconLay.shell.iconColumn && !iconLay.newTabRowRect.empty());
+        CHECK(iconSb.hitTest(iconLay.newTabRowRect.midX(), iconLay.newTabRowRect.midY()).kind ==
+              SidebarView::HitKind::NewTabRow);
+        CHECK(iconSb.onLeftDown(iconLay.newTabRowRect.midX(), iconLay.newTabRowRect.midY(), false, false, false, prefs));
+        CHECK(newTabClicks == 2);
+    }
+
+    // 6. TabStripView: constant close slot width, active auto-scroll, PinPreviewOverlay::updatePicture
+    {
+        TabManager tm(prefs);
+        TabChromeController chrome(tm, prefs, &pins, &folders, &archive);
+        prefs.setSidebar(false);
+        for (int i = 0; i < 4; ++i) {
+            tm.newTab("https://tab-" + std::to_string(i) + ".example", {.select = (i == 0)});
+        }
+        TabStripView ts;
+        auto snap0 = TabStripView::buildSnapshot(tm, chrome, prefs, {}, false, false, false, false, false);
+        const float initialTextRight = [&]() {
+            const auto& l = ts.computeLayout(1200.0f, prefs, snap0);
+            return l.loosePills.size() > 1 ? l.loosePills[1].textRect.right : 0.0f;
+        }();
+        CHECK(initialTextRight > 0.0f);
+        ts.onMouseMove(ts.lastLayout().loosePills[1].rect.midX(), ts.lastLayout().loosePills[1].rect.midY(), false);
+        const float hoveredTextRight = ts.computeLayout(1200.0f, prefs, snap0).loosePills[1].textRect.right;
+        CHECK(std::abs(hoveredTextRight - initialTextRight) < 0.01f);
+
+        for (int i = 4; i < 40; ++i) {
+            tm.newTab("https://tab-" + std::to_string(i) + ".example", {.select = false});
+        }
+        CHECK(tm.tabs().size() == 40);
+        tm.selectTab(tm.tabs().back()->id());
+        auto snapLast = TabStripView::buildSnapshot(tm, chrome, prefs, {}, false, false, false, false, false);
+        const auto& layScrolled = ts.computeLayout(720.0f, prefs, snapLast);
+        CHECK(layScrolled.scrollOffset > 0.0f);
+
+        PinPreviewOverlay pov;
+        PinPreviewOverlay::CardModel cm;
+        cm.tabId = 42;
+        cm.title = "Pin";
+        cm.url = "pin.example";
+        const ChromeBox anchor{10.0f, 10.0f, 46.0f, 46.0f};
+        const PopoverSide::Rect wa{0.0, 0.0, 1280.0, 800.0};
+        pov.beginHover(cm, anchor, false, wa);
+        CHECK(pov.isPending());
+        motion::MotionPolicy mp;
+        pov.tick(0.40, mp);
+        CHECK(pov.isPending());
+        auto pic = std::make_shared<engine::KeptPicture>(std::vector<uint8_t>{1, 2, 3}, true);
+        pov.updatePicture(42, pic, anchor, false, wa);
+        CHECK(pov.isPending());
+        pov.tick(0.25, mp);
+        CHECK(pov.isVisible() && !pov.isPending());
+    }
+
+    Disk::drain();
+    std::filesystem::remove_all(tempDir, ec);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -2916,6 +3131,7 @@ int main() {
     if (testArchiveRoutingAndHistoryClear() != 0) return 1;
     if (testLiveChromePreferenceReflow() != 0) return 1;
     if (testScale400TabsScrollStressAndPerformanceBudget() != 0) return 1;
+    if (testG5ParityAuditFixes() != 0) return 1;
     std::cout << "G5Tests passed.\n";
     return 0;
 }
